@@ -4,11 +4,11 @@ use crate::crypto::{NodeIdentity, PeerKeys, MAX_NICKNAME_BYTES, PEER_ANNOUNCE_LE
 use crate::error::DebrisError;
 use crate::packet::{MessageType, Packet};
 
-pub const MAX_SEEN_IDS: usize = 4096;
-pub const MAX_RELAY_QUEUE: usize = 256;
+pub const MAX_SEEN_IDS: usize = 8192;
+pub const MAX_RELAY_QUEUE: usize = 512;
 pub const MAX_KNOWN_PEERS: usize = 1024;
 pub const MAX_PEER_SYNC_TRACKED: usize = 64;
-pub const PACKET_EXPIRY_SEC: u64 = 3600;
+pub const PACKET_EXPIRY_SEC: u64 = 14400;
 pub const MAX_FUTURE_SKEW_SEC: u64 = 300;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -56,6 +56,7 @@ fun TerminalChatScreen(
     onSelectTarget: (SendTarget) -> Unit,
     messages: List<ChatLine>,
     onSend: (String) -> Unit,
+    onShareApk: () -> Unit,
     onPanicWipe: () -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
@@ -153,13 +154,25 @@ fun TerminalChatScreen(
                         }
                     }
                 )
-                Text(
-                    text = "peers:$peerCount",
-                    color = if (peerCount > 0) Color(0xFF00FF88) else Color(0xFF94A3B8),
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "[SHARE]",
+                        color = Color(0xFF38BDF8),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 13.sp,
+                        modifier = Modifier
+                            .clickable { onShareApk() }
+                            .padding(end = 10.dp)
+                    )
+                    Text(
+                        text = "peers:$peerCount",
+                        color = if (peerCount > 0) Color(0xFF00FF88) else Color(0xFF94A3B8),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                }
             }
             Spacer(modifier = Modifier.height(2.dp))
             Text(

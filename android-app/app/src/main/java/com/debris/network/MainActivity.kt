@@ -11,6 +11,8 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import com.debris.network.ble.BleMeshService
 import com.debris.network.core.ChatStore
 import com.debris.network.core.ContactStore
@@ -134,6 +136,7 @@ class MainActivity : ComponentActivity() {
                 onSelectTarget = { sendTarget = it },
                 messages = messages,
                 onSend = { input -> handleSend(input) },
+                onShareApk = { shareApkOffline() },
                 onPanicWipe = {
                     DebrisNative.panicWipe()
                     IdentityStore.wipe(this)
@@ -317,6 +320,21 @@ class MainActivity : ComponentActivity() {
 
     private fun persistChat() {
         ChatStore.save(this, localNickname, messages, savedGroups)
+    }
+
+    private fun shareApkOffline() {
+        runCatching {
+            val src = File(applicationInfo.sourceDir)
+            val dst = File(cacheDir, "debris-network.apk")
+            src.copyTo(dst, overwrite = true)
+            val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", dst)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/vnd.android.package-archive"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Share Debris Network APK (Offline)"))
+        }
     }
 
     private fun startAndBindMesh() {

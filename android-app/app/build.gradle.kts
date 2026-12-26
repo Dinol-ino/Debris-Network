@@ -20,10 +20,23 @@ android {
         }
     }
 
+    signingConfigs {
+        val ksFile = file("debris-release.jks")
+        if (ksFile.exists()) {
+            create("release") {
+                storeFile = ksFile
+                storePassword = "debris-mesh-release"
+                keyAlias = "debris"
+                keyPassword = "debris-mesh-release"
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

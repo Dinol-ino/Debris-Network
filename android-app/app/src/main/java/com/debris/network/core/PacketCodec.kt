@@ -12,7 +12,7 @@ object PacketCodec {
     const val PROTOCOL_VERSION: Byte = 0x01
     const val MSG_BROADCAST_TEXT: Byte = 0x01
     const val MAX_PAYLOAD_BYTES: Int = 256
-    const val DEFAULT_TTL: Byte = 7
+    const val DEFAULT_TTL: Byte = 15
     const val HEADER_SIZE: Int = 39
     const val SIGNATURE_SIZE: Int = 64
     const val MIN_PACKET_SIZE: Int = HEADER_SIZE + 1 + SIGNATURE_SIZE

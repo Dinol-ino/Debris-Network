@@ -11,7 +11,7 @@ class PacketCodecTest {
         val encoded = PacketCodec.encode(pkt)
         val decoded = PacketCodec.decode(encoded)
         assertEquals("ping #mesh", decoded.textUtf8())
-        assertEquals(7, decoded.ttl.toInt())
+        assertEquals(15, decoded.ttl.toInt())
     }
 
     @Test(expected = IllegalArgumentException::class)

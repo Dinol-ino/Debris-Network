@@ -32,7 +32,7 @@ class BleMeshService : Service() {
         private const val CHANNEL_ID = "debris_mesh_channel"
         private const val PEER_STALE_MS = 120_000L
         private const val PEER_RESYNC_MS = 15_000L
-        private const val MAX_SYNC_BATCH = 16
+        private const val MAX_SYNC_BATCH = 32
         val SERVICE_UUID: UUID = UUID.fromString("de810001-7e57-4a9b-b10e-de8100000001")
         val RX_CHAR_UUID: UUID = UUID.fromString("de810002-7e57-4a9b-b10e-de8100000002")
     }
@@ -64,6 +64,7 @@ class BleMeshService : Service() {
     private var advertiseCallback: AdvertiseCallback? = null
     private var scanCallback: ScanCallback? = null
     private var relayEnabled: Boolean = true
+    private var preferLongRangePhy: Boolean = true
 
     var onMessageDelivered: ((DeliveredMessage) -> Unit)? = null
     var onPeerCountChanged: ((Int) -> Unit)? = null
@@ -97,10 +98,11 @@ class BleMeshService : Service() {
         val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
         val policy = BatteryAdaptivePolicy.resolve(pct)
         relayEnabled = policy.relayEnabled
+        preferLongRangePhy = policy.preferLongRangePhy
         onBatteryTierChanged?.invoke(policy.tier.name)
 
         startGattServer()
-        startAdvertising(policy.advertiseMode)
+        startAdvertising(policy.advertiseMode, policy.txPowerLevel)
         startScanning(policy.scanMode)
     }
 
@@ -228,7 +230,7 @@ class BleMeshService : Service() {
     }
 
     private fun sendToPeer(device: BluetoothDevice, raw: ByteArray) {
-        device.connectGatt(this, false, object : BluetoothGattCallback() {
+        val gattCallback = object : BluetoothGattCallback() {
             private var effectiveMtu = 23
             private val chunkQueue = ArrayDeque<ByteArray>()
             private var rxChar: BluetoothGattCharacteristic? = null
@@ -305,13 +307,26 @@ class BleMeshService : Service() {
                     gatt.disconnect()
                 }
             }
-        })
+        }
+        val useCoded = preferLongRangePhy && bluetoothAdapter?.isLeCodedPhySupported == true
+        if (useCoded) {
+            device.connectGatt(
+                this,
+                false,
+                gattCallback,
+                BluetoothDevice.TRANSPORT_LE,
+                BluetoothDevice.PHY_LE_CODED_MASK or BluetoothDevice.PHY_LE_1M_MASK
+            )
+        } else {
+            device.connectGatt(this, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        }
     }
 
-    private fun startAdvertising(mode: Int) {
+    private fun startAdvertising(mode: Int, txPower: Int) {
         advertiser = bluetoothAdapter?.bluetoothLeAdvertiser ?: return
         val settings = AdvertiseSettings.Builder()
             .setAdvertiseMode(mode)
+            .setTxPowerLevel(txPower)
             .setConnectable(true)
             .build()
         val data = AdvertiseData.Builder()

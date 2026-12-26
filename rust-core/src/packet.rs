@@ -2,8 +2,8 @@ use crate::error::DebrisError;
 
 pub const PROTOCOL_VERSION: u8 = 0x01;
 pub const MAX_PAYLOAD_BYTES: usize = 256;
-pub const DEFAULT_TTL: u8 = 7;
-pub const MAX_TTL: u8 = 15;
+pub const DEFAULT_TTL: u8 = 15;
+pub const MAX_TTL: u8 = 30;
 
 /// Fixed binary header size before variable payload:
 /// version(1) + type(1) + flags(1) + ttl(1) + hop_count(1) + msg_id(16) + sender_fp(8) + timestamp(8) + payload_len(2) = 39 bytes
