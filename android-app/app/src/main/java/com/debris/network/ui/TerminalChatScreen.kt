@@ -1,7 +1,11 @@
 package com.debris.network.ui
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -14,7 +18,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -50,18 +57,23 @@ fun TerminalChatScreen(
     localNickname: String,
     peerCount: Int,
     batteryTier: String,
+    locationEnabled: Boolean,
+    onToggleLocation: () -> Unit,
     verifiedPeers: List<BleMeshService.VerifiedPeer>,
     joinedGroups: List<String>,
     sendTarget: SendTarget,
     onSelectTarget: (SendTarget) -> Unit,
     messages: List<ChatLine>,
     onSend: (String) -> Unit,
+    onPickImage: () -> Unit,
     onShareApk: () -> Unit,
+    onOpenMapCoord: (String) -> Unit,
     onPanicWipe: () -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
     var panicTapCount by remember { mutableIntStateOf(0) }
     var showPanicConfirm by remember { mutableStateOf(false) }
+    var showDrawPad by remember { mutableStateOf(false) }
 
     val maxBytes = when (sendTarget) {
         is SendTarget.MeshBroadcast -> PacketCodec.MAX_PAYLOAD_BYTES
@@ -120,6 +132,16 @@ fun TerminalChatScreen(
         )
     }
 
+    if (showDrawPad) {
+        SketchPadDialog(
+            onDismiss = { showDrawPad = false },
+            onSendSketch = { brailleArt ->
+                showDrawPad = false
+                onSend(brailleArt)
+            }
+        )
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -156,27 +178,37 @@ fun TerminalChatScreen(
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
+                        text = if (locationEnabled) "[LOC:ON]" else "[LOC:OFF]",
+                        color = if (locationEnabled) Color(0xFF00FF88) else Color(0xFF64748B),
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clickable { onToggleLocation() }
+                            .padding(end = 8.dp)
+                    )
+                    Text(
                         text = "[SHARE]",
                         color = Color(0xFF38BDF8),
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 13.sp,
+                        fontSize = 12.sp,
                         modifier = Modifier
                             .clickable { onShareApk() }
-                            .padding(end = 10.dp)
+                            .padding(end = 8.dp)
                     )
                     Text(
-                        text = "peers:$peerCount",
+                        text = "p:$peerCount",
                         color = if (peerCount > 0) Color(0xFF00FF88) else Color(0xFF94A3B8),
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
-                        fontSize = 14.sp
+                        fontSize = 13.sp
                     )
                 }
             }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "you:$selfLabel  •  mode:$batteryTier  •  /join <ch> <pass>  •  /save <id> <name>",
+                text = "you:$selfLabel  •  $batteryTier  •  /loc  /sos  /join <ch> <pass>",
                 color = Color(0xFF94A3B8),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp
@@ -246,7 +278,9 @@ fun TerminalChatScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(messages, key = { it.id }) { line ->
+                val isGeo = line.text.startsWith("[LOC]") || line.text.startsWith("[SOS]")
                 val senderColor = when {
+                    line.text.startsWith("[SOS]") -> Color(0xFFEF4444)
                     line.isDm -> Color(0xFFF59E0B)
                     line.groupChannel.isNotEmpty() -> Color(0xFFA855F7)
                     line.isSelf -> Color(0xFF00FF88)
@@ -268,7 +302,12 @@ fun TerminalChatScreen(
                     withStyle(SpanStyle(color = senderColor, fontWeight = FontWeight.Bold)) {
                         append("<${line.senderHex}> ")
                     }
-                    withStyle(SpanStyle(color = Color(0xFFF8FAFC))) {
+                    if (line.text.contains('\n')) append('\n')
+                    withStyle(
+                        SpanStyle(
+                            color = if (isGeo) Color(0xFF38BDF8) else Color(0xFFF8FAFC)
+                        )
+                    ) {
                         append(line.text)
                     }
                     withStyle(SpanStyle(color = Color(0xFF94A3B8))) {
@@ -278,19 +317,41 @@ fun TerminalChatScreen(
                 Text(
                     text = formatted,
                     fontFamily = FontFamily.Monospace,
-                    fontSize = 15.sp,
-                    lineHeight = 22.sp
+                    fontSize = 14.sp,
+                    lineHeight = 19.sp,
+                    modifier = if (isGeo) {
+                        Modifier.clickable { onOpenMapCoord(line.text) }
+                    } else {
+                        Modifier
+                    }
                 )
             }
         }
 
         HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
 
+        // Compact Media / Geo Action Strip
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SmallActionChip("[IMG]", Color(0xFF38BDF8)) { onPickImage() }
+            SmallActionChip("[DRAW]", Color(0xFFA855F7)) { showDrawPad = true }
+            SmallActionChip("[LOC]", if (locationEnabled) Color(0xFF00FF88) else Color(0xFF64748B)) {
+                onSend("/loc")
+            }
+            SmallActionChip("[SOS]", if (locationEnabled) Color(0xFFEF4444) else Color(0xFF64748B)) {
+                onSend("/sos")
+            }
+        }
+
         // Input Bar with high-contrast SEND button & live dynamic byte counter
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 10.dp),
+                .padding(top = 8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             val hintText = when (sendTarget) {
@@ -368,4 +429,100 @@ fun TerminalChatScreen(
             }
         }
     }
+}
+
+@Composable
+private fun SmallActionChip(label: String, color: Color, onClick: () -> Unit) {
+    Text(
+        text = label,
+        color = color,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        fontSize = 12.sp,
+        modifier = Modifier
+            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(6.dp))
+            .background(Color(0xFF111827), RoundedCornerShape(6.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 5.dp)
+    )
+}
+
+@Composable
+private fun SketchPadDialog(onDismiss: () -> Unit, onSendSketch: (String) -> Unit) {
+    val gridW = 32
+    val gridH = 16
+    val pixels = remember { mutableStateListOf<Boolean>().apply { repeat(gridW * gridH) { add(false) } } }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Color(0xFF111827),
+        titleContentColor = Color(0xFF00FF88),
+        title = {
+            Text("Micro-Sketchpad (195B)", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+        },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .background(Color(0xFF0A0E12), RoundedCornerShape(6.dp))
+                        .border(1.dp, Color(0xFF334155), RoundedCornerShape(6.dp))
+                        .pointerInput(Unit) {
+                            detectTapGestures { offset ->
+                                val x = ((offset.x / size.width) * gridW).toInt().coerceIn(0, gridW - 1)
+                                val y = ((offset.y / size.height) * gridH).toInt().coerceIn(0, gridH - 1)
+                                pixels[y * gridW + x] = true
+                            }
+                        }
+                        .pointerInput(Unit) {
+                            detectDragGestures { change, _ ->
+                                val x = ((change.position.x / size.width) * gridW).toInt().coerceIn(0, gridW - 1)
+                                val y = ((change.position.y / size.height) * gridH).toInt().coerceIn(0, gridH - 1)
+                                pixels[y * gridW + x] = true
+                            }
+                        }
+                ) {
+                    val cellW = size.width / gridW
+                    val cellH = size.height / gridH
+                    for (y in 0 until gridH) {
+                        for (x in 0 until gridW) {
+                            if (pixels[y * gridW + x]) {
+                                drawRect(
+                                    color = Color(0xFF00FF88),
+                                    topLeft = Offset(x * cellW, y * cellH),
+                                    size = Size(cellW, cellH)
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Draw with finger • fits in 1 BLE packet",
+                    color = Color(0xFF94A3B8),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSendSketch(AsciiMediaCodec.brailleGridToString(pixels.toBooleanArray())) },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00FF88), contentColor = Color(0xFF0A0E12))
+            ) {
+                Text("SEND", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            Row {
+                TextButton(onClick = { for (i in pixels.indices) pixels[i] = false }) {
+                    Text("Clear", fontFamily = FontFamily.Monospace, color = Color(0xFF94A3B8))
+                }
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel", fontFamily = FontFamily.Monospace, color = Color(0xFF94A3B8))
+                }
+            }
+        }
+    )
 }

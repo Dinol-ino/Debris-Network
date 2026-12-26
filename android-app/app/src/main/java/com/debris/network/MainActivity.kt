@@ -1,26 +1,34 @@
 package com.debris.network
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.*
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.location.Location
+import android.location.LocationManager
+import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
-import java.io.File
 import com.debris.network.ble.BleMeshService
 import com.debris.network.core.ChatStore
 import com.debris.network.core.ContactStore
 import com.debris.network.core.DebrisNative
 import com.debris.network.core.IdentityStore
+import com.debris.network.ui.AsciiMediaCodec
 import com.debris.network.ui.ChatLine
 import com.debris.network.ui.SendTarget
 import com.debris.network.ui.TerminalChatScreen
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
 
@@ -37,6 +45,7 @@ class MainActivity : ComponentActivity() {
     private var sendTarget by mutableStateOf<SendTarget>(SendTarget.MeshBroadcast)
     private var peerCount by mutableIntStateOf(0)
     private var batteryTier by mutableStateOf("NORM")
+    private var locationEnabled by mutableStateOf(false)
 
     private val conn = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
@@ -86,16 +95,34 @@ class MainActivity : ComponentActivity() {
         if (bleGranted) {
             startAndBindMesh()
         } else {
-            appendMessage(
-                ChatLine(
-                    id = "sys-perm-denied",
-                    timestamp = timeFmt.format(Date()),
-                    senderHex = "SYSTEM",
-                    text = "BLE permissions denied; mesh radio disabled.",
-                    hops = 0,
-                    isSelf = true
-                )
-            )
+            addSystemLine("BLE permissions denied; mesh radio disabled.", System.currentTimeMillis() / 1000L)
+        }
+    }
+
+    private val locPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        locationEnabled = granted
+        val nowSec = System.currentTimeMillis() / 1000L
+        addSystemLine(
+            if (granted) "Location module ON (only shared when you send /loc or /sos)."
+            else "Location permission denied; staying OFF.",
+            nowSec
+        )
+    }
+
+    private val imagePicker = registerForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@registerForActivityResult
+        runCatching {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                val bmp = BitmapFactory.decodeStream(stream) ?: return@use
+                val ascii = AsciiMediaCodec.bitmapToAscii(bmp)
+                handleSend(ascii)
+            }
         }
     }
 
@@ -107,7 +134,6 @@ class MainActivity : ComponentActivity() {
             DebrisNative.exportIdentitySeeds()?.let { IdentityStore.saveSeeds(this, it) }
         }
 
-        // Restore permanent chat history, nickname, and joined encrypted groups
         val storedChat = ChatStore.load(this)
         localNickname = storedChat.nickname
         if (localNickname.isNotBlank()) DebrisNative.setNickname(localNickname)
@@ -115,7 +141,6 @@ class MainActivity : ComponentActivity() {
         savedGroups.addAll(storedChat.groups)
         savedGroups.forEach { DebrisNative.joinGroup(it.channel, it.passphrase) }
 
-        // Restore private saved contacts into Rust PeerDirectory
         savedContacts.addAll(ContactStore.load(this))
         savedContacts.forEach { c ->
             DebrisNative.registerSavedPeer(c.fpHex, c.keys64, c.alias)
@@ -130,13 +155,19 @@ class MainActivity : ComponentActivity() {
                 localNickname = localNickname,
                 peerCount = peerCount,
                 batteryTier = batteryTier,
+                locationEnabled = locationEnabled,
+                onToggleLocation = { toggleLocation() },
                 verifiedPeers = verifiedPeers,
                 joinedGroups = savedGroups.map { it.channel },
                 sendTarget = sendTarget,
                 onSelectTarget = { sendTarget = it },
                 messages = messages,
                 onSend = { input -> handleSend(input) },
+                onPickImage = {
+                    imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
                 onShareApk = { shareApkOffline() },
+                onOpenMapCoord = { line -> openGeoIntent(line) },
                 onPanicWipe = {
                     DebrisNative.panicWipe()
                     IdentityStore.wipe(this)
@@ -148,11 +179,57 @@ class MainActivity : ComponentActivity() {
                     verifiedPeers.clear()
                     sendTarget = SendTarget.MeshBroadcast
                     localNickname = ""
+                    locationEnabled = false
                     meshService?.clearLocalBuffers()
                     localFpHex = DebrisNative.initOrLoadIdentity(null)
                     DebrisNative.exportIdentitySeeds()?.let { IdentityStore.saveSeeds(this, it) }
                 }
             )
+        }
+    }
+
+    private fun toggleLocation() {
+        val nowSec = System.currentTimeMillis() / 1000L
+        if (locationEnabled) {
+            locationEnabled = false
+            addSystemLine("Location module turned OFF.", nowSec)
+            return
+        }
+        val fine = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
+        val coarse = hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (fine || coarse) {
+            locationEnabled = true
+            addSystemLine("Location module ON (only shared when you send /loc or /sos).", nowSec)
+        } else {
+            locPermLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun readBestLocation(): Location? {
+        if (!locationEnabled) return null
+        val lm = getSystemService(LOCATION_SERVICE) as? LocationManager ?: return null
+        val providers = listOf(
+            LocationManager.GPS_PROVIDER,
+            LocationManager.NETWORK_PROVIDER,
+            LocationManager.PASSIVE_PROVIDER
+        )
+        return providers.mapNotNull { p -> runCatching { lm.getLastKnownLocation(p) }.getOrNull() }
+            .maxByOrNull { it.time }
+    }
+
+    private fun openGeoIntent(line: String) {
+        val match = Regex("""(-?\d+\.\d+),\s*(-?\d+\.\d+)""").find(line) ?: return
+        val lat = match.groupValues[1]
+        val lon = match.groupValues[2]
+        runCatching {
+            val uri = Uri.parse("geo:$lat,$lon?q=$lat,$lon")
+            startActivity(Intent(Intent.ACTION_VIEW, uri))
         }
     }
 
@@ -170,6 +247,22 @@ class MainActivity : ComponentActivity() {
     private fun handleSend(input: String) {
         val nowSec = System.currentTimeMillis() / 1000L
         when {
+            input == "/loc" || input == "/sos" -> {
+                if (!locationEnabled) {
+                    addSystemLine("Location is OFF. Tap [LOC:OFF] at top to enable.", nowSec)
+                    return
+                }
+                val loc = readBestLocation()
+                if (loc == null) {
+                    addSystemLine("No GPS/location fix yet (try outdoors).", nowSec)
+                    return
+                }
+                val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+                val batt = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
+                val tag = if (input == "/sos") "[SOS]" else "[LOC]"
+                val msg = String.format(Locale.US, "%s %.5f, %.5f (batt:%d%%)", tag, loc.latitude, loc.longitude, batt)
+                dispatchToActiveTarget(msg, nowSec)
+            }
             input.startsWith("/nick ") -> {
                 val newNick = input.removePrefix("/nick ").trim().take(24)
                 localNickname = newNick
@@ -232,29 +325,32 @@ class MainActivity : ComponentActivity() {
                     sendEncryptedDm(parts[0], parts[1], nowSec)
                 }
             }
-            sendTarget is SendTarget.DirectPeer -> {
-                sendEncryptedDm((sendTarget as SendTarget.DirectPeer).peer.fpHex, input, nowSec)
-            }
-            sendTarget is SendTarget.GroupChannel -> {
-                val ch = (sendTarget as SendTarget.GroupChannel).channel
-                val encoded = DebrisNative.createGroupMessage(ch, input, nowSec)
+            else -> dispatchToActiveTarget(input, nowSec)
+        }
+    }
+
+    private fun dispatchToActiveTarget(text: String, nowSec: Long) {
+        when (val t = sendTarget) {
+            is SendTarget.DirectPeer -> sendEncryptedDm(t.peer.fpHex, text, nowSec)
+            is SendTarget.GroupChannel -> {
+                val encoded = DebrisNative.createGroupMessage(t.channel, text, nowSec)
                 if (encoded != null) {
                     meshService?.broadcastPacket(encoded)
                     appendMessage(
                         ChatLine(
-                            id = "grp-$ch-$nowSec-${messages.size}",
+                            id = "grp-${t.channel}-$nowSec-${messages.size}",
                             timestamp = timeFmt.format(Date(nowSec * 1000L)),
                             senderHex = selfDisplay(),
-                            text = input,
+                            text = text,
                             hops = 0,
                             isSelf = true,
-                            groupChannel = ch
+                            groupChannel = t.channel
                         )
                     )
                 }
             }
-            else -> {
-                val encoded = DebrisNative.createBroadcastText(input, nowSec)
+            is SendTarget.MeshBroadcast -> {
+                val encoded = DebrisNative.createBroadcastText(text, nowSec)
                 if (encoded != null) {
                     meshService?.broadcastPacket(encoded)
                     appendMessage(
@@ -262,7 +358,7 @@ class MainActivity : ComponentActivity() {
                             id = "$localFpHex-$nowSec-${messages.size}",
                             timestamp = timeFmt.format(Date(nowSec * 1000L)),
                             senderHex = selfDisplay(),
-                            text = input,
+                            text = text,
                             hops = 0,
                             isSelf = true
                         )
