@@ -1,31 +1,10 @@
 package com.debris.network.ui
 
-import android.graphics.Bitmap
-import android.graphics.Color
-
 /**
- * Converts Gallery bitmaps and 1-bit touch sketches into ultra-compact ASCII/Braille text
+ * Encodes 1-bit touch sketches into compact Unicode Braille text
  * that fits inside a single 236-byte encrypted BLE mesh packet.
  */
 object AsciiMediaCodec {
-    private const val RAMP = " .:-=+*#%@"
-
-    // 20x8 ASCII = 167 UTF-8 bytes (fits in #mesh 256B, DM 240B, and GRP 236B)
-    fun bitmapToAscii(src: Bitmap, cols: Int = 20, rows: Int = 8): String {
-        val scaled = Bitmap.createScaledBitmap(src, cols, rows, true)
-        val sb = StringBuilder(cols * rows + rows)
-        for (y in 0 until rows) {
-            for (x in 0 until cols) {
-                val px = scaled.getPixel(x, y)
-                val lum = (0.299 * Color.red(px) + 0.587 * Color.green(px) + 0.114 * Color.blue(px)) / 255.0
-                val idx = (lum * (RAMP.length - 1)).toInt().coerceIn(0, RAMP.length - 1)
-                sb.append(RAMP[idx])
-            }
-            if (y < rows - 1) sb.append('\n')
-        }
-        return sb.toString()
-    }
-
     // 32x16 pixels -> 16x4 Braille chars = 64*3 + 3 = 195 UTF-8 bytes (fits in all channels)
     fun brailleGridToString(pixels: BooleanArray, width: Int = 32, height: Int = 16): String {
         val cols = width / 2
@@ -56,4 +35,3 @@ object AsciiMediaCodec {
         return idx in pixels.indices && pixels[idx]
     }
 }
-

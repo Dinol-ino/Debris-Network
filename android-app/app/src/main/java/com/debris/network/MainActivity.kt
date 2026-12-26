@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.*
 import android.content.pm.PackageManager
-import android.graphics.BitmapFactory
 import android.location.Location
 import android.location.LocationManager
 import android.net.Uri
@@ -14,7 +13,6 @@ import android.os.Bundle
 import android.os.IBinder
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
@@ -24,10 +22,10 @@ import com.debris.network.core.ChatStore
 import com.debris.network.core.ContactStore
 import com.debris.network.core.DebrisNative
 import com.debris.network.core.IdentityStore
-import com.debris.network.ui.AsciiMediaCodec
 import com.debris.network.ui.ChatLine
 import com.debris.network.ui.SendTarget
 import com.debris.network.ui.TerminalChatScreen
+import com.debris.network.ui.WALLPAPER_THEMES
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.*
@@ -38,6 +36,7 @@ class MainActivity : ComponentActivity() {
     private var meshService: BleMeshService? = null
     private var localFpHex by mutableStateOf("--------")
     private var localNickname by mutableStateOf("")
+    private var wallpaperIndex by mutableIntStateOf(0)
     private val messages = mutableStateListOf<ChatLine>()
     private val savedGroups = mutableStateListOf<ChatStore.SavedGroup>()
     private val savedContacts = mutableListOf<ContactStore.SavedContact>()
@@ -113,19 +112,6 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private val imagePicker = registerForActivityResult(
-        ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri == null) return@registerForActivityResult
-        runCatching {
-            contentResolver.openInputStream(uri)?.use { stream ->
-                val bmp = BitmapFactory.decodeStream(stream) ?: return@use
-                val ascii = AsciiMediaCodec.bitmapToAscii(bmp)
-                handleSend(ascii)
-            }
-        }
-    }
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val savedSeeds = IdentityStore.loadSeeds(this)
@@ -136,6 +122,7 @@ class MainActivity : ComponentActivity() {
 
         val storedChat = ChatStore.load(this)
         localNickname = storedChat.nickname
+        wallpaperIndex = storedChat.wallpaperIndex
         if (localNickname.isNotBlank()) DebrisNative.setNickname(localNickname)
         messages.addAll(storedChat.messages)
         savedGroups.addAll(storedChat.groups)
@@ -157,15 +144,17 @@ class MainActivity : ComponentActivity() {
                 batteryTier = batteryTier,
                 locationEnabled = locationEnabled,
                 onToggleLocation = { toggleLocation() },
+                wallpaperIndex = wallpaperIndex,
+                onSelectWallpaper = { idx ->
+                    wallpaperIndex = idx
+                    persistChat()
+                },
                 verifiedPeers = verifiedPeers,
                 joinedGroups = savedGroups.map { it.channel },
                 sendTarget = sendTarget,
                 onSelectTarget = { sendTarget = it },
                 messages = messages,
                 onSend = { input -> handleSend(input) },
-                onPickImage = {
-                    imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                },
                 onShareApk = { shareApkOffline() },
                 onOpenMapCoord = { line -> openGeoIntent(line) },
                 onPanicWipe = {
@@ -179,6 +168,7 @@ class MainActivity : ComponentActivity() {
                     verifiedPeers.clear()
                     sendTarget = SendTarget.MeshBroadcast
                     localNickname = ""
+                    wallpaperIndex = 0
                     locationEnabled = false
                     meshService?.clearLocalBuffers()
                     localFpHex = DebrisNative.initOrLoadIdentity(null)
@@ -247,9 +237,14 @@ class MainActivity : ComponentActivity() {
     private fun handleSend(input: String) {
         val nowSec = System.currentTimeMillis() / 1000L
         when {
+            input == "/wall" -> {
+                wallpaperIndex = (wallpaperIndex + 1) % WALLPAPER_THEMES.size
+                persistChat()
+                addSystemLine("Wallpaper: ${WALLPAPER_THEMES[wallpaperIndex].name}", nowSec)
+            }
             input == "/loc" || input == "/sos" -> {
                 if (!locationEnabled) {
-                    addSystemLine("Location is OFF. Tap [LOC:OFF] at top to enable.", nowSec)
+                    addSystemLine("Location is OFF. Tap LOC OFF at top to enable.", nowSec)
                     return
                 }
                 val loc = readBestLocation()
@@ -415,7 +410,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun persistChat() {
-        ChatStore.save(this, localNickname, messages, savedGroups)
+        ChatStore.save(this, localNickname, messages, savedGroups, wallpaperIndex)
     }
 
     private fun shareApkOffline() {

@@ -27,21 +27,23 @@ object ChatStore {
     data class StoredState(
         val nickname: String,
         val messages: List<ChatLine>,
-        val groups: List<SavedGroup>
+        val groups: List<SavedGroup>,
+        val wallpaperIndex: Int
     )
 
     fun load(context: Context): StoredState {
         return runCatching {
             val file = File(context.filesDir, FILE_NAME)
-            if (!file.exists()) return StoredState("", emptyList(), emptyList())
+            if (!file.exists()) return StoredState("", emptyList(), emptyList(), 0)
             val raw = file.readBytes()
-            if (raw.size <= GCM_IV_LEN) return StoredState("", emptyList(), emptyList())
+            if (raw.size <= GCM_IV_LEN) return StoredState("", emptyList(), emptyList(), 0)
             val iv = raw.copyOfRange(0, GCM_IV_LEN)
             val ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             val json = JSONObject(String(cipher.doFinal(ct), Charsets.UTF_8))
             val nick = json.optString("nickname", "")
+            val wallIdx = json.optInt("wallpaper", 0)
 
             val arr = json.optJSONArray("messages") ?: JSONArray()
             val list = ArrayList<ChatLine>(arr.length())
@@ -67,15 +69,16 @@ object ChatStore {
                 val g = grpArr.getJSONObject(i)
                 groups.add(SavedGroup(g.getString("ch"), g.getString("pass")))
             }
-            StoredState(nick, list, groups)
-        }.getOrElse { StoredState("", emptyList(), emptyList()) }
+            StoredState(nick, list, groups, wallIdx)
+        }.getOrElse { StoredState("", emptyList(), emptyList(), 0) }
     }
 
     fun save(
         context: Context,
         nickname: String,
         messages: List<ChatLine>,
-        groups: List<SavedGroup>
+        groups: List<SavedGroup>,
+        wallpaperIndex: Int = 0
     ) {
         runCatching {
             val arr = JSONArray()
@@ -98,6 +101,7 @@ object ChatStore {
             }
             val root = JSONObject()
                 .put("nickname", nickname)
+                .put("wallpaper", wallpaperIndex)
                 .put("messages", arr)
                 .put("groups", grpArr)
             val pt = root.toString().toByteArray(Charsets.UTF_8)
