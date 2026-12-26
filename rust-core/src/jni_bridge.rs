@@ -1,11 +1,11 @@
 use std::sync::{Mutex, OnceLock};
 
 use jni::objects::{JByteArray, JClass, JString};
-use jni::sys::{jbyteArray, jlong, jstring};
+use jni::sys::{jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
 
 use crate::crypto::{random_msg_id, NodeIdentity};
-use crate::packet::{MessageType, Packet};
+use crate::packet::{MessageType, Packet, PROTOCOL_VERSION};
 use crate::router::{IngestOutcome, MeshRouter};
 
 struct NodeState {
@@ -30,18 +30,50 @@ where
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_debris_network_core_DebrisNative_initNode<'local>(
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_initOrLoadIdentity<'local>(
     env: JNIEnv<'local>,
     _cls: JClass<'local>,
+    seed_bytes: JByteArray<'local>,
 ) -> jstring {
+    let maybe_seeds = if seed_bytes.is_null() {
+        None
+    } else {
+        env.convert_byte_array(&seed_bytes).ok()
+    };
+
     let fp_hex = with_state(|s| {
-        s.identity = NodeIdentity::generate();
+        s.identity = match maybe_seeds {
+            Some(ref b) if b.len() == 64 => {
+                let mut ed = [0u8; 32];
+                let mut x = [0u8; 32];
+                ed.copy_from_slice(&b[..32]);
+                x.copy_from_slice(&b[32..64]);
+                NodeIdentity::from_seeds(ed, x)
+            }
+            _ => NodeIdentity::generate(),
+        };
         s.router.clear();
         s.identity.fingerprint_hex()
     });
+
     env.new_string(fp_hex)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_exportIdentitySeeds<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+) -> jbyteArray {
+    let seeds = with_state(|s| s.identity.export_seeds().ok());
+    match seeds {
+        Some(b) => env
+            .byte_array_from_slice(&b)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
 }
 
 #[no_mangle]
@@ -112,9 +144,73 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_createBroadcast
     }
 }
 
+#[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_createDirectEncrypted<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    peer_fp_hex: JString<'local>,
+    text: JString<'local>,
+    now_sec: jlong,
+) -> jbyteArray {
+    let target_hex: String = match env.get_string(&peer_fp_hex) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let input: String = match env.get_string(&text) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    let bytes = with_state(|s| {
+        let (peer_fp, peer_keys) = s.router.find_peer_by_hex(&target_hex)?;
+        let msg_id = random_msg_id();
+        let ts = now_sec.max(0) as u64;
+        let aad = Packet::dm_aad(
+            PROTOCOL_VERSION,
+            MessageType::DirectEncrypted,
+            &msg_id,
+            &s.identity.fingerprint(),
+            ts,
+        );
+        let ct = s
+            .identity
+            .encrypt_dm(
+                &peer_keys.x25519_pub,
+                &peer_fp,
+                &msg_id,
+                &aad,
+                input.as_bytes(),
+            )
+            .ok()?;
+        let mut pkt = Packet::new(
+            MessageType::DirectEncrypted,
+            msg_id,
+            s.identity.fingerprint(),
+            ts,
+            ct,
+        )
+        .ok()?;
+        s.identity.sign_packet(&mut pkt).ok()?;
+        let encoded = pkt.encode().ok()?;
+        s.router.enqueue_outbound(&pkt, ts).ok()?;
+        Some(encoded)
+    });
+
+    match bytes {
+        Some(b) => env
+            .byte_array_from_slice(&b)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
 /// Ingests raw packet bytes, verifies Ed25519 signature + replay window + dedup,
-/// and returns `"OK|<senderHex>|<hops>|<timestampSec>|<utf8Text>"` for BroadcastText,
-/// `"PEER|<senderHex>"` for PeerAnnounce, `"DROP"` for duplicates, or `"ERR|<reason>"` on failure.
+/// and returns:
+/// - `"OK|<senderHex>|<hops>|<timestampSec>|<utf8Text>"` for BroadcastText
+/// - `"DM|<senderHex>|<hops>|<timestampSec>|<utf8Plaintext>"` for DirectEncrypted addressed to us
+/// - `"PEER|<senderHex>"` for PeerAnnounce
+/// - `"DROP"` for duplicates, or `"ERR|<reason>"` on failure.
 #[no_mangle]
 pub extern "system" fn Java_com_debris_network_core_DebrisNative_ingestPacket<'local>(
     env: JNIEnv<'local>,
@@ -145,6 +241,31 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_ingestPacket<'l
                             packet.hop_count, packet.timestamp_sec
                         )
                     }
+                    MessageType::DirectEncrypted => {
+                        if let Some(peer) = s.router.get_peer_keys(&packet.sender_fp) {
+                            let aad = Packet::dm_aad(
+                                packet.version,
+                                packet.msg_type,
+                                &packet.msg_id,
+                                &packet.sender_fp,
+                                packet.timestamp_sec,
+                            );
+                            if let Ok(pt) = s.identity.decrypt_dm(
+                                &peer.x25519_pub,
+                                &packet.sender_fp,
+                                &packet.msg_id,
+                                &aad,
+                                &packet.payload,
+                            ) {
+                                let txt = String::from_utf8_lossy(&pt);
+                                return format!(
+                                    "DM|{sender_hex}|{}|{}|{txt}",
+                                    packet.hop_count, packet.timestamp_sec
+                                );
+                            }
+                        }
+                        format!("RELAY_DM|{sender_hex}")
+                    }
                     _ => format!("CTRL|{sender_hex}"),
                 }
             }
@@ -158,14 +279,19 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_ingestPacket<'l
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_debris_network_core_DebrisNative_drainNextRelay<'local>(
-    env: JNIEnv<'local>,
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_nextPacketForPeer<'local>(
+    mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
+    peer_addr: JString<'local>,
     now_sec: jlong,
 ) -> jbyteArray {
+    let addr: String = match env.get_string(&peer_addr) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
     let next = with_state(|s| {
         s.router
-            .drain_relay_batch(1, now_sec.max(0) as u64)
+            .packets_for_peer(&addr, 1, now_sec.max(0) as u64)
             .into_iter()
             .next()
     });
@@ -176,6 +302,14 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_drainNextRelay<
             .unwrap_or(std::ptr::null_mut()),
         None => std::ptr::null_mut(),
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_queuedCount<'local>(
+    _env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+) -> jint {
+    with_state(|s| s.router.queued_count() as jint)
 }
 
 #[no_mangle]

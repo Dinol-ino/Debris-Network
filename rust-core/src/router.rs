@@ -7,6 +7,7 @@ use crate::packet::{MessageType, Packet};
 pub const MAX_SEEN_IDS: usize = 4096;
 pub const MAX_RELAY_QUEUE: usize = 256;
 pub const MAX_KNOWN_PEERS: usize = 1024;
+pub const MAX_PEER_SYNC_TRACKED: usize = 64;
 pub const PACKET_EXPIRY_SEC: u64 = 3600;
 pub const MAX_FUTURE_SKEW_SEC: u64 = 300;
 
@@ -20,6 +21,7 @@ pub enum IngestOutcome {
 
 #[derive(Debug, Clone)]
 struct QueuedPacket {
+    msg_id: [u8; 16],
     encoded: Vec<u8>,
     enqueued_at_sec: u64,
 }
@@ -31,6 +33,7 @@ pub struct MeshRouter {
     relay_queue: VecDeque<QueuedPacket>,
     known_peers: HashMap<[u8; 8], PeerKeys>,
     peer_order: VecDeque<[u8; 8]>,
+    sent_to_peer: HashMap<String, HashSet<[u8; 16]>>,
 }
 
 impl Default for MeshRouter {
@@ -47,6 +50,7 @@ impl MeshRouter {
             relay_queue: VecDeque::with_capacity(MAX_RELAY_QUEUE),
             known_peers: HashMap::new(),
             peer_order: VecDeque::new(),
+            sent_to_peer: HashMap::new(),
         }
     }
 
@@ -66,6 +70,21 @@ impl MeshRouter {
         self.known_peers.get(fp).copied()
     }
 
+    /// Finds a peer by full 16-char hex fingerprint or 8-char prefix.
+    pub fn find_peer_by_hex(&self, hex_prefix: &str) -> Option<([u8; 8], PeerKeys)> {
+        let needle = hex_prefix.to_ascii_lowercase();
+        if needle.len() < 4 {
+            return None;
+        }
+        for (fp, keys) in &self.known_peers {
+            let fp_hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+            if fp_hex.starts_with(&needle) {
+                return Some((*fp, *keys));
+            }
+        }
+        None
+    }
+
     pub fn register_peer(&mut self, fp: [u8; 8], keys: PeerKeys) {
         if !self.known_peers.contains_key(&fp) {
             if self.peer_order.len() >= MAX_KNOWN_PEERS {
@@ -78,11 +97,11 @@ impl MeshRouter {
         self.known_peers.insert(fp, keys);
     }
 
-    /// Marks a locally originated packet ID as seen and queues its encoded bytes for peers.
+    /// Marks a locally originated packet ID as seen and queues its encoded bytes for store-and-forward.
     pub fn enqueue_outbound(&mut self, packet: &Packet, now_sec: u64) -> Result<(), DebrisError> {
         self.record_seen(packet.msg_id);
         let encoded = packet.encode()?;
-        self.push_queue(encoded, now_sec);
+        self.push_queue(packet.msg_id, encoded, now_sec);
         Ok(())
     }
 
@@ -144,12 +163,42 @@ impl MeshRouter {
             forward.ttl -= 1;
             forward.hop_count = forward.hop_count.saturating_add(1);
             if let Ok(encoded) = forward.encode() {
-                self.push_queue(encoded, now_sec);
+                self.push_queue(packet.msg_id, encoded, now_sec);
                 relayed = true;
             }
         }
 
         Ok(IngestOutcome::Deliver { packet, relayed })
+    }
+
+    /// Store-and-forward sync for a specific peer address: returns up to `max_batch`
+    /// non-expired packets not yet sent to `peer_addr`, while keeping them in the cache
+    /// for other peers that may arrive later.
+    pub fn packets_for_peer(
+        &mut self,
+        peer_addr: &str,
+        max_batch: usize,
+        now_sec: u64,
+    ) -> Vec<Vec<u8>> {
+        self.purge_expired(now_sec);
+        if self.sent_to_peer.len() >= MAX_PEER_SYNC_TRACKED
+            && !self.sent_to_peer.contains_key(peer_addr)
+        {
+            if let Some(first_key) = self.sent_to_peer.keys().next().cloned() {
+                self.sent_to_peer.remove(&first_key);
+            }
+        }
+        let sent_set = self.sent_to_peer.entry(peer_addr.to_string()).or_default();
+        let mut out = Vec::new();
+        for item in &self.relay_queue {
+            if out.len() >= max_batch {
+                break;
+            }
+            if sent_set.insert(item.msg_id) {
+                out.push(item.encoded.clone());
+            }
+        }
+        out
     }
 
     /// Drains up to `max_batch` non-expired packets for BLE transmission.
@@ -165,13 +214,14 @@ impl MeshRouter {
         batch
     }
 
-    /// Clears all cached packet IDs, peer keys, and queued messages (used on Panic Wipe).
+    /// Clears all cached packet IDs, peer keys, sync tracking, and queued messages (Panic Wipe).
     pub fn clear(&mut self) {
         self.seen_order.clear();
         self.seen_set.clear();
         self.relay_queue.clear();
         self.known_peers.clear();
         self.peer_order.clear();
+        self.sent_to_peer.clear();
     }
 
     fn record_seen(&mut self, id: [u8; 16]) {
@@ -185,11 +235,12 @@ impl MeshRouter {
         }
     }
 
-    fn push_queue(&mut self, encoded: Vec<u8>, now_sec: u64) {
+    fn push_queue(&mut self, msg_id: [u8; 16], encoded: Vec<u8>, now_sec: u64) {
         if self.relay_queue.len() >= MAX_RELAY_QUEUE {
             self.relay_queue.pop_front();
         }
         self.relay_queue.push_back(QueuedPacket {
+            msg_id,
             encoded,
             enqueued_at_sec: now_sec,
         });

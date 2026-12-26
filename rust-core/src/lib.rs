@@ -325,4 +325,40 @@ mod tests {
         ));
         assert_eq!(router.queued_count(), 0);
     }
+
+    #[test]
+    fn identity_seed_persistence_and_per_peer_store_and_forward() {
+        let alice = NodeIdentity::generate();
+        let seeds = alice.export_seeds().unwrap();
+        let mut ed = [0u8; 32];
+        let mut x = [0u8; 32];
+        ed.copy_from_slice(&seeds[..32]);
+        x.copy_from_slice(&seeds[32..64]);
+        let restored = NodeIdentity::from_seeds(ed, x);
+        assert_eq!(alice.fingerprint(), restored.fingerprint());
+        assert_eq!(
+            alice.ed25519_public_bytes().unwrap(),
+            restored.ed25519_public_bytes().unwrap()
+        );
+
+        let now = 1_700_000_000;
+        let mut router = MeshRouter::new();
+        let mut pkt = Packet::new(
+            MessageType::BroadcastText,
+            random_msg_id(),
+            restored.fingerprint(),
+            now,
+            b"data mule packet".to_vec(),
+        )
+        .unwrap();
+        restored.sign_packet(&mut pkt).unwrap();
+        router.enqueue_outbound(&pkt, now).unwrap();
+
+        // Peer B receives it once, not twice
+        assert_eq!(router.packets_for_peer("AA:BB:CC:01", 8, now + 5).len(), 1);
+        assert_eq!(router.packets_for_peer("AA:BB:CC:01", 8, now + 6).len(), 0);
+
+        // Peer C walks into range later and ALSO receives it
+        assert_eq!(router.packets_for_peer("AA:BB:CC:02", 8, now + 60).len(), 1);
+    }
 }

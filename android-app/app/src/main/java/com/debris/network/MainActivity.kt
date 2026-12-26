@@ -13,6 +13,7 @@ import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
 import com.debris.network.ble.BleMeshService
 import com.debris.network.core.DebrisNative
+import com.debris.network.core.IdentityStore
 import com.debris.network.ui.ChatLine
 import com.debris.network.ui.TerminalChatScreen
 import java.text.SimpleDateFormat
@@ -42,7 +43,8 @@ class MainActivity : ComponentActivity() {
                             senderHex = msg.senderHex,
                             text = msg.text,
                             hops = msg.hops,
-                            isSelf = false
+                            isSelf = false,
+                            isDm = msg.isDm
                         )
                     )
                 }
@@ -77,7 +79,11 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        localFpHex = DebrisNative.initNode()
+        val savedSeeds = IdentityStore.loadSeeds(this)
+        localFpHex = DebrisNative.initOrLoadIdentity(savedSeeds)
+        if (savedSeeds == null) {
+            DebrisNative.exportIdentitySeeds()?.let { IdentityStore.saveSeeds(this, it) }
+        }
         ensurePermissionsAndStart()
 
         setContent {
@@ -86,28 +92,64 @@ class MainActivity : ComponentActivity() {
                 peerCount = peerCount,
                 batteryTier = batteryTier,
                 messages = messages,
-                onSend = { text ->
+                onSend = { input ->
                     val nowSec = System.currentTimeMillis() / 1000L
-                    val encoded = DebrisNative.createBroadcastText(text, nowSec)
-                    if (encoded != null) {
-                        meshService?.broadcastPacket(encoded)
-                        messages.add(
-                            ChatLine(
-                                id = "$localFpHex-$nowSec-${messages.size}",
-                                timestamp = timeFmt.format(Date(nowSec * 1000L)),
-                                senderHex = localFpHex,
-                                text = text,
-                                hops = 0,
-                                isSelf = true
+                    if (input.startsWith("/dm ")) {
+                        val parts = input.removePrefix("/dm ").trim().split(" ", limit = 2)
+                        if (parts.size == 2 && parts[1].isNotBlank()) {
+                            val targetFp = parts[0]
+                            val dmText = parts[1]
+                            val encoded = DebrisNative.createDirectEncrypted(targetFp, dmText, nowSec)
+                            if (encoded != null) {
+                                meshService?.broadcastPacket(encoded)
+                                messages.add(
+                                    ChatLine(
+                                        id = "dm-$localFpHex-$nowSec-${messages.size}",
+                                        timestamp = timeFmt.format(Date(nowSec * 1000L)),
+                                        senderHex = "to:$targetFp",
+                                        text = dmText,
+                                        hops = 0,
+                                        isSelf = true,
+                                        isDm = true
+                                    )
+                                )
+                            } else {
+                                messages.add(
+                                    ChatLine(
+                                        id = "sys-dm-err-${messages.size}",
+                                        timestamp = timeFmt.format(Date(nowSec * 1000L)),
+                                        senderHex = "SYSTEM",
+                                        text = "Unknown peer '$targetFp' (wait for PeerAnnounce).",
+                                        hops = 0,
+                                        isSelf = true
+                                    )
+                                )
+                            }
+                        }
+                    } else {
+                        val encoded = DebrisNative.createBroadcastText(input, nowSec)
+                        if (encoded != null) {
+                            meshService?.broadcastPacket(encoded)
+                            messages.add(
+                                ChatLine(
+                                    id = "$localFpHex-$nowSec-${messages.size}",
+                                    timestamp = timeFmt.format(Date(nowSec * 1000L)),
+                                    senderHex = localFpHex,
+                                    text = input,
+                                    hops = 0,
+                                    isSelf = true
+                                )
                             )
-                        )
+                        }
                     }
                 },
                 onPanicWipe = {
                     DebrisNative.panicWipe()
+                    IdentityStore.wipe(this)
                     messages.clear()
                     meshService?.clearLocalBuffers()
-                    localFpHex = DebrisNative.initNode()
+                    localFpHex = DebrisNative.initOrLoadIdentity(null)
+                    DebrisNative.exportIdentitySeeds()?.let { IdentityStore.saveSeeds(this, it) }
                 }
             )
         }

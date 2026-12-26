@@ -35,10 +35,20 @@ impl NodeIdentity {
     pub fn generate() -> Self {
         let mut ed_seed = [0u8; 32];
         OsRng.fill_bytes(&mut ed_seed);
-        let signing_key = SigningKey::from_bytes(&ed_seed);
+        let mut x_seed = [0u8; 32];
+        OsRng.fill_bytes(&mut x_seed);
+        let identity = Self::from_seeds(ed_seed, x_seed);
         ed_seed.zeroize();
+        x_seed.zeroize();
+        identity
+    }
 
-        let x25519_secret = X25519Secret::random_from_rng(OsRng);
+    /// Restores a persisted identity from 32-byte Ed25519 and X25519 seeds.
+    pub fn from_seeds(mut ed_seed: [u8; 32], mut x_seed: [u8; 32]) -> Self {
+        let signing_key = SigningKey::from_bytes(&ed_seed);
+        let x25519_secret = X25519Secret::from(x_seed);
+        ed_seed.zeroize();
+        x_seed.zeroize();
         let fingerprint = compute_fingerprint(signing_key.verifying_key().as_bytes());
 
         Self {
@@ -46,6 +56,22 @@ impl NodeIdentity {
             x25519_secret: Some(x25519_secret),
             fingerprint,
         }
+    }
+
+    /// Exports 64-byte `(ed_seed || x_seed)` for encrypted local persistence.
+    pub fn export_seeds(&self) -> Result<[u8; 64], DebrisError> {
+        let ed = self
+            .signing_key
+            .as_ref()
+            .ok_or(DebrisError::IdentityWiped)?;
+        let x = self
+            .x25519_secret
+            .as_ref()
+            .ok_or(DebrisError::IdentityWiped)?;
+        let mut out = [0u8; 64];
+        out[..32].copy_from_slice(&ed.to_bytes());
+        out[32..].copy_from_slice(&x.to_bytes());
+        Ok(out)
     }
 
     pub fn fingerprint(&self) -> [u8; 8] {

@@ -21,8 +21,8 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Foreground BLE Mesh service acting as GATT Server (receives fragmented packets)
- * and GATT Client (negotiates MTU, fragments via BleFrameCodec, and waits for
- * onCharacteristicWrite before disconnecting). All crypto/routing runs in Rust via DebrisNative.
+ * and GATT Client (negotiates MTU, fragments via BleFrameCodec, waits for
+ * onCharacteristicWrite, and syncs store-and-forward packets when peers appear).
  */
 @SuppressLint("MissingPermission")
 class BleMeshService : Service() {
@@ -31,12 +31,20 @@ class BleMeshService : Service() {
         private const val TAG = "DebrisBLE"
         private const val CHANNEL_ID = "debris_mesh_channel"
         private const val PEER_STALE_MS = 120_000L
+        private const val PEER_RESYNC_MS = 15_000L
+        private const val MAX_SYNC_BATCH = 16
         val SERVICE_UUID: UUID = UUID.fromString("de810001-7e57-4a9b-b10e-de8100000001")
         val RX_CHAR_UUID: UUID = UUID.fromString("de810002-7e57-4a9b-b10e-de8100000002")
     }
 
-    data class PeerEntry(val device: BluetoothDevice, val lastSeenMs: Long)
-    data class DeliveredMessage(val senderHex: String, val hops: Int, val timestampSec: Long, val text: String)
+    data class PeerEntry(val device: BluetoothDevice, val lastSeenMs: Long, val lastSyncMs: Long)
+    data class DeliveredMessage(
+        val senderHex: String,
+        val hops: Int,
+        val timestampSec: Long,
+        val text: String,
+        val isDm: Boolean
+    )
 
     inner class LocalBinder : Binder() {
         fun service(): BleMeshService = this@BleMeshService
@@ -149,7 +157,8 @@ class BleMeshService : Service() {
         val nowSec = System.currentTimeMillis() / 1000L
         val res = DebrisNative.ingestPacket(raw, nowSec)
         when {
-            res.startsWith("OK|") -> {
+            res.startsWith("OK|") || res.startsWith("DM|") -> {
+                val isDm = res.startsWith("DM|")
                 val parts = res.split("|", limit = 5)
                 if (parts.size == 5) {
                     onMessageDelivered?.invoke(
@@ -157,25 +166,37 @@ class BleMeshService : Service() {
                             senderHex = parts[1],
                             hops = parts[2].toIntOrNull() ?: 0,
                             timestampSec = parts[3].toLongOrNull() ?: nowSec,
-                            text = parts[4]
+                            text = parts[4],
+                            isDm = isDm
                         )
                     )
                 }
-                flushRelayQueue(nowSec)
+                syncAllPeers(nowSec)
             }
             res.startsWith("PEER|") -> {
                 Log.d(TAG, "Verified peer ${res.removePrefix("PEER|")}")
-                flushRelayQueue(nowSec)
+                syncAllPeers(nowSec)
+            }
+            res.startsWith("RELAY_DM|") -> {
+                Log.d(TAG, "Relaying encrypted DM from ${res.removePrefix("RELAY_DM|")}")
+                syncAllPeers(nowSec)
             }
             res.startsWith("ERR|") -> Log.w(TAG, "Rust rejected packet: $res")
         }
     }
 
-    private fun flushRelayQueue(nowSec: Long) {
+    private fun syncAllPeers(nowSec: Long) {
         if (!relayEnabled) return
-        while (true) {
-            val next = DebrisNative.drainNextRelay(nowSec) ?: break
-            broadcastPacket(next)
+        discoveredPeers.values.forEach { entry ->
+            syncQueuedForPeer(entry.device, nowSec)
+        }
+    }
+
+    private fun syncQueuedForPeer(device: BluetoothDevice, nowSec: Long) {
+        if (!relayEnabled) return
+        for (i in 0 until MAX_SYNC_BATCH) {
+            val next = DebrisNative.nextPacketForPeer(device.address, nowSec) ?: break
+            sendToPeer(device, next)
         }
     }
 
@@ -287,12 +308,21 @@ class BleMeshService : Service() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 val dev = result.device ?: return
                 val nowMs = System.currentTimeMillis()
-                val isNew = discoveredPeers.put(dev.address, PeerEntry(dev, nowMs)) == null
+                val prev = discoveredPeers[dev.address]
+                val shouldSync = prev == null || (nowMs - prev.lastSyncMs >= PEER_RESYNC_MS)
+                discoveredPeers[dev.address] = PeerEntry(
+                    device = dev,
+                    lastSeenMs = nowMs,
+                    lastSyncMs = if (shouldSync) nowMs else prev!!.lastSyncMs
+                )
                 pruneStalePeers(nowMs)
-                if (isNew) {
+                if (prev == null) {
                     onPeerCountChanged?.invoke(discoveredPeers.size)
-                    val announce = DebrisNative.buildPeerAnnounce(nowMs / 1000L)
-                    if (announce != null) sendToPeer(dev, announce)
+                }
+                if (shouldSync) {
+                    val nowSec = nowMs / 1000L
+                    DebrisNative.buildPeerAnnounce(nowSec)?.let { sendToPeer(dev, it) }
+                    syncQueuedForPeer(dev, nowSec)
                 }
             }
 

@@ -30,7 +30,8 @@ data class ChatLine(
     val senderHex: String,
     val text: String,
     val hops: Int,
-    val isSelf: Boolean
+    val isSelf: Boolean,
+    val isDm: Boolean = false
 )
 
 @Composable
@@ -100,10 +101,10 @@ fun TerminalChatScreen(
             }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "id:$localFingerprintHex  •  mode:$batteryTier",
+                text = "id:$localFingerprintHex  •  mode:$batteryTier  •  /dm <id> <msg>",
                 color = Color(0xFF94A3B8),
                 fontFamily = FontFamily.Monospace,
-                fontSize = 12.sp
+                fontSize = 11.sp
             )
         }
 
@@ -118,13 +119,22 @@ fun TerminalChatScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             items(messages, key = { it.id }) { line ->
-                val senderColor = if (line.isSelf) Color(0xFF00FF88) else Color(0xFF38BDF8)
+                val senderColor = when {
+                    line.isDm -> Color(0xFFF59E0B)
+                    line.isSelf -> Color(0xFF00FF88)
+                    else -> Color(0xFF38BDF8)
+                }
                 val formatted = buildAnnotatedString {
                     withStyle(SpanStyle(color = Color(0xFF64748B))) {
                         append("[${line.timestamp}] ")
                     }
+                    if (line.isDm) {
+                        withStyle(SpanStyle(color = Color(0xFFF59E0B), fontWeight = FontWeight.Bold)) {
+                            append("[DM] ")
+                        }
+                    }
                     withStyle(SpanStyle(color = senderColor, fontWeight = FontWeight.Bold)) {
-                        append("<${line.senderHex.take(8)}> ")
+                        append("<${line.senderHex.take(11)}> ")
                     }
                     withStyle(SpanStyle(color = Color(0xFFF8FAFC))) {
                         append(line.text)
@@ -157,9 +167,9 @@ fun TerminalChatScreen(
                 modifier = Modifier.weight(1f),
                 placeholder = {
                     Text(
-                        text = "message #mesh...",
+                        text = "message #mesh or /dm <id> <msg>...",
                         fontFamily = FontFamily.Monospace,
-                        fontSize = 15.sp,
+                        fontSize = 14.sp,
                         color = Color(0xFF64748B)
                     )
                 },
