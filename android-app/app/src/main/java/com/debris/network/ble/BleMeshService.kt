@@ -44,7 +44,8 @@ class BleMeshService : Service() {
         val hops: Int,
         val timestampSec: Long,
         val text: String,
-        val isDm: Boolean
+        val isDm: Boolean,
+        val groupChannel: String = ""
     )
 
     inner class LocalBinder : Binder() {
@@ -187,8 +188,24 @@ class BleMeshService : Service() {
                 onVerifiedPeersChanged?.invoke(peers)
                 syncAllPeers(nowSec)
             }
-            res.startsWith("RELAY_DM|") -> {
-                Log.d(TAG, "Relaying encrypted DM from ${res.removePrefix("RELAY_DM|")}")
+            res.startsWith("GRP|") -> {
+                val parts = res.split("|", limit = 6)
+                if (parts.size == 6) {
+                    onMessageDelivered?.invoke(
+                        DeliveredMessage(
+                            senderHex = parts[2],
+                            hops = parts[3].toIntOrNull() ?: 0,
+                            timestampSec = parts[4].toLongOrNull() ?: nowSec,
+                            text = parts[5],
+                            isDm = false,
+                            groupChannel = parts[1]
+                        )
+                    )
+                }
+                syncAllPeers(nowSec)
+            }
+            res.startsWith("RELAY_DM|") || res.startsWith("RELAY_GRP|") -> {
+                Log.d(TAG, "Relaying encrypted packet: $res")
                 syncAllPeers(nowSec)
             }
             res.startsWith("ERR|") -> Log.w(TAG, "Rust rejected packet: $res")

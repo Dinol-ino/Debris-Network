@@ -18,6 +18,7 @@ pub enum MessageType {
     DirectEncrypted = 0x02,
     PeerAnnounce = 0x03,
     Ack = 0x04,
+    GroupEncrypted = 0x05,
 }
 
 impl TryFrom<u8> for MessageType {
@@ -29,6 +30,7 @@ impl TryFrom<u8> for MessageType {
             0x02 => Ok(Self::DirectEncrypted),
             0x03 => Ok(Self::PeerAnnounce),
             0x04 => Ok(Self::Ack),
+            0x05 => Ok(Self::GroupEncrypted),
             other => Err(DebrisError::UnknownMessageType(other)),
         }
     }

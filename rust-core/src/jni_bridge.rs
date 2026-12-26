@@ -1,10 +1,15 @@
+use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jbyteArray, jint, jlong, jstring};
 use jni::JNIEnv;
+use zeroize::Zeroize;
 
-use crate::crypto::{random_msg_id, NodeIdentity};
+use crate::crypto::{
+    decrypt_group, derive_group_credentials, encrypt_group, random_msg_id, NodeIdentity, PeerKeys,
+    GROUP_ID_LEN,
+};
 use crate::packet::{MessageType, Packet, PROTOCOL_VERSION};
 use crate::router::{IngestOutcome, MeshRouter};
 
@@ -12,6 +17,7 @@ struct NodeState {
     identity: NodeIdentity,
     router: MeshRouter,
     nickname: String,
+    groups: HashMap<[u8; GROUP_ID_LEN], (String, [u8; 32])>,
 }
 
 static STATE: OnceLock<Mutex<NodeState>> = OnceLock::new();
@@ -25,6 +31,7 @@ where
             identity: NodeIdentity::generate(),
             router: MeshRouter::new(),
             nickname: String::new(),
+            groups: HashMap::new(),
         })
     });
     let mut guard = lock.lock().expect("debris state mutex poisoned");
@@ -307,6 +314,31 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_ingestPacket<'l
                         }
                         format!("RELAY_DM|{sender_hex}")
                     }
+                    MessageType::GroupEncrypted => {
+                        if packet.payload.len() > GROUP_ID_LEN {
+                            let mut gid = [0u8; GROUP_ID_LEN];
+                            gid.copy_from_slice(&packet.payload[..GROUP_ID_LEN]);
+                            if let Some((ch_name, gkey)) = s.groups.get(&gid) {
+                                let aad = Packet::dm_aad(
+                                    packet.version,
+                                    packet.msg_type,
+                                    &packet.msg_id,
+                                    &packet.sender_fp,
+                                    packet.timestamp_sec,
+                                );
+                                if let Ok(pt) =
+                                    decrypt_group(&gid, gkey, &packet.msg_id, &aad, &packet.payload)
+                                {
+                                    let txt = String::from_utf8_lossy(&pt);
+                                    return format!(
+                                        "GRP|{ch_name}|{sender_hex}|{}|{}|{txt}",
+                                        packet.hop_count, packet.timestamp_sec
+                                    );
+                                }
+                            }
+                        }
+                        format!("RELAY_GRP|{sender_hex}")
+                    }
                     _ => format!("CTRL|{sender_hex}"),
                 }
             }
@@ -354,6 +386,181 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_queuedCount<'lo
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_joinGroup<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    channel: JString<'local>,
+    passphrase: JString<'local>,
+) -> jstring {
+    let ch: String = match env.get_string(&channel) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let pass: String = match env.get_string(&passphrase) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let norm = ch.trim().trim_start_matches('#').to_ascii_lowercase();
+    let id_hex = match derive_group_credentials(&norm, &pass) {
+        Ok((gid, gkey)) => {
+            with_state(|s| {
+                s.groups.insert(gid, (norm, gkey));
+            });
+            gid.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        }
+        Err(_) => String::new(),
+    };
+    env.new_string(id_hex)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_leaveGroup<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    channel: JString<'local>,
+) {
+    if let Ok(s) = env.get_string(&channel) {
+        let ch: String = s.into();
+        let norm = ch.trim().trim_start_matches('#').to_ascii_lowercase();
+        with_state(|st| {
+            st.groups.retain(|_, (name, key)| {
+                if *name == norm {
+                    key.zeroize();
+                    false
+                } else {
+                    true
+                }
+            });
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_createGroupMessage<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    channel: JString<'local>,
+    text: JString<'local>,
+    now_sec: jlong,
+) -> jbyteArray {
+    let ch: String = match env.get_string(&channel) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let input: String = match env.get_string(&text) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let norm = ch.trim().trim_start_matches('#').to_ascii_lowercase();
+    let bytes = with_state(|s| {
+        let (&gid, (_, gkey)) = s.groups.iter().find(|(_, (name, _))| *name == norm)?;
+        let msg_id = random_msg_id();
+        let ts = now_sec.max(0) as u64;
+        let aad = Packet::dm_aad(
+            PROTOCOL_VERSION,
+            MessageType::GroupEncrypted,
+            &msg_id,
+            &s.identity.fingerprint(),
+            ts,
+        );
+        let payload = encrypt_group(&gid, gkey, &msg_id, &aad, input.as_bytes()).ok()?;
+        let mut pkt = Packet::new(
+            MessageType::GroupEncrypted,
+            msg_id,
+            s.identity.fingerprint(),
+            ts,
+            payload,
+        )
+        .ok()?;
+        s.identity.sign_packet(&mut pkt).ok()?;
+        let encoded = pkt.encode().ok()?;
+        s.router.enqueue_outbound(&pkt, ts).ok()?;
+        Some(encoded)
+    });
+    match bytes {
+        Some(b) => env
+            .byte_array_from_slice(&b)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_registerSavedPeer<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    fp_hex: JString<'local>,
+    keys_64: JByteArray<'local>,
+    nick: JString<'local>,
+) {
+    let hex_str: String = match env.get_string(&fp_hex) {
+        Ok(s) => s.into(),
+        Err(_) => return,
+    };
+    let nick_str: String = match env.get_string(&nick) {
+        Ok(s) => s.into(),
+        Err(_) => String::new(),
+    };
+    let raw = match env.convert_byte_array(&keys_64) {
+        Ok(b) if b.len() == 64 => b,
+        _ => return,
+    };
+    if hex_str.len() != 16 {
+        return;
+    }
+    let mut fp = [0u8; 8];
+    for (i, slot) in fp.iter_mut().enumerate() {
+        let Ok(byte) = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16) else {
+            return;
+        };
+        *slot = byte;
+    }
+    let mut ed = [0u8; 32];
+    let mut x = [0u8; 32];
+    ed.copy_from_slice(&raw[..32]);
+    x.copy_from_slice(&raw[32..64]);
+    with_state(|s| {
+        s.router.register_peer(
+            fp,
+            PeerKeys {
+                ed25519_pub: ed,
+                x25519_pub: x,
+                nickname: nick_str,
+            },
+        );
+    });
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_exportPeerKeys<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    fp_hex: JString<'local>,
+) -> jbyteArray {
+    let hex_str: String = match env.get_string(&fp_hex) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let keys = with_state(|s| {
+        let (_, k) = s.router.find_peer_by_hex(&hex_str)?;
+        let mut out = Vec::with_capacity(64);
+        out.extend_from_slice(&k.ed25519_pub);
+        out.extend_from_slice(&k.x25519_pub);
+        Some(out)
+    });
+    match keys {
+        Some(b) => env
+            .byte_array_from_slice(&b)
+            .map(|a| a.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_debris_network_core_DebrisNative_panicWipe<'local>(
     _env: JNIEnv<'local>,
     _cls: JClass<'local>,
@@ -362,5 +569,9 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_panicWipe<'loca
         s.identity.panic_wipe();
         s.router.clear();
         s.nickname.clear();
+        for (_, key) in s.groups.values_mut() {
+            key.zeroize();
+        }
+        s.groups.clear();
     });
 }

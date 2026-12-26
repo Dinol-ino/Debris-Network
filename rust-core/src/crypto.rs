@@ -14,8 +14,11 @@ use crate::packet::Packet;
 
 const X25519_BIND_DOMAIN: &[u8] = b"debris-x25519-bind-v1";
 const DM_HKDF_INFO: &[u8] = b"debris-network-dm-v2";
+const GROUP_ID_DOMAIN: &[u8] = b"debris-group-id-v1";
+const GROUP_HKDF_INFO: &[u8] = b"debris-group-key-v1";
 pub const PEER_ANNOUNCE_LEN: usize = 32 + 32 + 64;
 pub const MAX_NICKNAME_BYTES: usize = 24;
+pub const GROUP_ID_LEN: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerKeys {
@@ -281,6 +284,168 @@ fn clamp_utf8(s: &str, max_bytes: usize) -> &[u8] {
         end -= 1;
     }
     &bytes[..end]
+}
+
+/// Derives `(group_id[4], group_key[32])` from a channel name and shared passphrase.
+pub fn derive_group_credentials(
+    channel: &str,
+    passphrase: &str,
+) -> Result<([u8; GROUP_ID_LEN], [u8; 32]), DebrisError> {
+    let norm_chan = channel.trim().to_ascii_lowercase();
+    if norm_chan.is_empty() || passphrase.is_empty() {
+        return Err(DebrisError::CryptoFailure);
+    }
+    let mut id_hasher = Sha256::new();
+    id_hasher.update(GROUP_ID_DOMAIN);
+    id_hasher.update(norm_chan.as_bytes());
+    id_hasher.update(b":");
+    id_hasher.update(passphrase.as_bytes());
+    let id_digest = id_hasher.finalize();
+    let mut group_id = [0u8; GROUP_ID_LEN];
+    group_id.copy_from_slice(&id_digest[..GROUP_ID_LEN]);
+
+    let hk = Hkdf::<Sha256>::new(Some(norm_chan.as_bytes()), passphrase.as_bytes());
+    let mut group_key = [0u8; 32];
+    hk.expand(GROUP_HKDF_INFO, &mut group_key)
+        .map_err(|_| DebrisError::CryptoFailure)?;
+    Ok((group_id, group_key))
+}
+
+/// Encrypts a group payload: `group_id(4B) || ChaCha20-Poly1305(ct + 16B tag)`.
+pub fn encrypt_group(
+    group_id: &[u8; GROUP_ID_LEN],
+    group_key: &[u8; 32],
+    msg_id: &[u8; 16],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, DebrisError> {
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(group_key).map_err(|_| DebrisError::CryptoFailure)?;
+    let mut full_aad = Vec::with_capacity(aad.len() + GROUP_ID_LEN);
+    full_aad.extend_from_slice(aad);
+    full_aad.extend_from_slice(group_id);
+    let nonce = Nonce::from_slice(&msg_id[..12]);
+    let ct = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &full_aad,
+            },
+        )
+        .map_err(|_| DebrisError::CryptoFailure)?;
+    let mut out = Vec::with_capacity(GROUP_ID_LEN + ct.len());
+    out.extend_from_slice(group_id);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypts a group payload when `payload[..4]` matches `group_id`.
+pub fn decrypt_group(
+    group_id: &[u8; GROUP_ID_LEN],
+    group_key: &[u8; 32],
+    msg_id: &[u8; 16],
+    aad: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, DebrisError> {
+    if payload.len() <= GROUP_ID_LEN || &payload[..GROUP_ID_LEN] != group_id {
+        return Err(DebrisError::CryptoFailure);
+    }
+    let cipher =
+        ChaCha20Poly1305::new_from_slice(group_key).map_err(|_| DebrisError::CryptoFailure)?;
+    let mut full_aad = Vec::with_capacity(aad.len() + GROUP_ID_LEN);
+    full_aad.extend_from_slice(aad);
+    full_aad.extend_from_slice(group_id);
+    let nonce = Nonce::from_slice(&msg_id[..12]);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: &payload[GROUP_ID_LEN..],
+                aad: &full_aad,
+            },
+        )
+        .map_err(|_| DebrisError::CryptoFailure)
+}
+
+/// Derives `(group_id[4], group_key[32])` from a channel name and shared passphrase.
+pub fn derive_group_credentials(
+    channel: &str,
+    passphrase: &str,
+) -> Result<([u8; GROUP_ID_LEN], [u8; 32]), DebrisError> {
+    let norm_chan = channel.trim().to_ascii_lowercase();
+    if norm_chan.is_empty() || passphrase.is_empty() {
+        return Err(DebrisError::CryptoFailure);
+    }
+    let mut id_hasher = Sha256::new();
+    id_hasher.update(GROUP_ID_DOMAIN);
+    id_hasher.update(norm_chan.as_bytes());
+    id_hasher.update(b":");
+    id_hasher.update(passphrase.as_bytes());
+    let id_digest = id_hasher.finalize();
+    let mut group_id = [0u8; GROUP_ID_LEN];
+    group_id.copy_from_slice(&id_digest[..GROUP_ID_LEN]);
+
+    let hk = Hkdf::<Sha256>::new(Some(norm_chan.as_bytes()), passphrase.as_bytes());
+    let mut group_key = [0u8; 32];
+    hk.expand(GROUP_HKDF_INFO, &mut group_key)
+        .map_err(|_| DebrisError::CryptoFailure)?;
+    Ok((group_id, group_key))
+}
+
+/// Encrypts a group payload: `group_id(4B) || ChaCha20-Poly1305(ct + 16B tag)`.
+pub fn encrypt_group(
+    group_id: &[u8; GROUP_ID_LEN],
+    group_key: &[u8; 32],
+    msg_id: &[u8; 16],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>, DebrisError> {
+    let cipher = ChaCha20Poly1305::new_from_slice(group_key).map_err(|_| DebrisError::CryptoFailure)?;
+    let mut full_aad = Vec::with_capacity(aad.len() + GROUP_ID_LEN);
+    full_aad.extend_from_slice(aad);
+    full_aad.extend_from_slice(group_id);
+    let nonce = Nonce::from_slice(&msg_id[..12]);
+    let ct = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad: &full_aad,
+            },
+        )
+        .map_err(|_| DebrisError::CryptoFailure)?;
+    let mut out = Vec::with_capacity(GROUP_ID_LEN + ct.len());
+    out.extend_from_slice(group_id);
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
+/// Decrypts a group payload when `payload[..4]` matches `group_id`.
+pub fn decrypt_group(
+    group_id: &[u8; GROUP_ID_LEN],
+    group_key: &[u8; 32],
+    msg_id: &[u8; 16],
+    aad: &[u8],
+    payload: &[u8],
+) -> Result<Vec<u8>, DebrisError> {
+    if payload.len() <= GROUP_ID_LEN || &payload[..GROUP_ID_LEN] != group_id {
+        return Err(DebrisError::CryptoFailure);
+    }
+    let cipher = ChaCha20Poly1305::new_from_slice(group_key).map_err(|_| DebrisError::CryptoFailure)?;
+    let mut full_aad = Vec::with_capacity(aad.len() + GROUP_ID_LEN);
+    full_aad.extend_from_slice(aad);
+    full_aad.extend_from_slice(group_id);
+    let nonce = Nonce::from_slice(&msg_id[..12]);
+    cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: &payload[GROUP_ID_LEN..],
+                aad: &full_aad,
+            },
+        )
+        .map_err(|_| DebrisError::CryptoFailure)
 }
 
 fn derive_dm_key(

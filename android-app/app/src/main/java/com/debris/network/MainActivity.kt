@@ -13,9 +13,11 @@ import androidx.compose.runtime.*
 import androidx.core.content.ContextCompat
 import com.debris.network.ble.BleMeshService
 import com.debris.network.core.ChatStore
+import com.debris.network.core.ContactStore
 import com.debris.network.core.DebrisNative
 import com.debris.network.core.IdentityStore
 import com.debris.network.ui.ChatLine
+import com.debris.network.ui.SendTarget
 import com.debris.network.ui.TerminalChatScreen
 import java.text.SimpleDateFormat
 import java.util.*
@@ -27,8 +29,10 @@ class MainActivity : ComponentActivity() {
     private var localFpHex by mutableStateOf("--------")
     private var localNickname by mutableStateOf("")
     private val messages = mutableStateListOf<ChatLine>()
+    private val savedGroups = mutableStateListOf<ChatStore.SavedGroup>()
+    private val savedContacts = mutableListOf<ContactStore.SavedContact>()
     private val verifiedPeers = mutableStateListOf<BleMeshService.VerifiedPeer>()
-    private var selectedDmPeer by mutableStateOf<BleMeshService.VerifiedPeer?>(null)
+    private var sendTarget by mutableStateOf<SendTarget>(SendTarget.MeshBroadcast)
     private var peerCount by mutableIntStateOf(0)
     private var batteryTier by mutableStateOf("NORM")
 
@@ -39,16 +43,15 @@ class MainActivity : ComponentActivity() {
             svc.onPeerCountChanged = { count -> runOnUiThread { peerCount = count } }
             svc.onBatteryTierChanged = { tier -> runOnUiThread { batteryTier = tier } }
             svc.onVerifiedPeersChanged = { peers ->
-                runOnUiThread {
-                    verifiedPeers.clear()
-                    verifiedPeers.addAll(peers)
-                }
+                runOnUiThread { refreshPeerList(peers) }
             }
             svc.onMessageDelivered = { msg ->
                 runOnUiThread {
+                    val savedAlias = savedContacts.firstOrNull { it.fpHex == msg.senderHex }?.alias.orEmpty()
                     val peerNick = verifiedPeers.firstOrNull { it.fpHex == msg.senderHex }?.nickname.orEmpty()
-                    val displaySender = if (peerNick.isNotBlank()) {
-                        "$peerNick#${msg.senderHex.take(4)}"
+                    val resolvedName = savedAlias.ifBlank { peerNick }
+                    val displaySender = if (resolvedName.isNotBlank()) {
+                        "$resolvedName#${msg.senderHex.take(4)}"
                     } else {
                         msg.senderHex.take(8)
                     }
@@ -60,7 +63,8 @@ class MainActivity : ComponentActivity() {
                             text = msg.text,
                             hops = msg.hops,
                             isSelf = false,
-                            isDm = msg.isDm
+                            isDm = msg.isDm,
+                            groupChannel = msg.groupChannel
                         )
                     )
                 }
@@ -101,10 +105,20 @@ class MainActivity : ComponentActivity() {
             DebrisNative.exportIdentitySeeds()?.let { IdentityStore.saveSeeds(this, it) }
         }
 
+        // Restore permanent chat history, nickname, and joined encrypted groups
         val storedChat = ChatStore.load(this)
         localNickname = storedChat.nickname
         if (localNickname.isNotBlank()) DebrisNative.setNickname(localNickname)
         messages.addAll(storedChat.messages)
+        savedGroups.addAll(storedChat.groups)
+        savedGroups.forEach { DebrisNative.joinGroup(it.channel, it.passphrase) }
+
+        // Restore private saved contacts into Rust PeerDirectory
+        savedContacts.addAll(ContactStore.load(this))
+        savedContacts.forEach { c ->
+            DebrisNative.registerSavedPeer(c.fpHex, c.keys64, c.alias)
+            verifiedPeers.add(BleMeshService.VerifiedPeer(c.fpHex, c.alias))
+        }
 
         ensurePermissionsAndStart()
 
@@ -115,17 +129,21 @@ class MainActivity : ComponentActivity() {
                 peerCount = peerCount,
                 batteryTier = batteryTier,
                 verifiedPeers = verifiedPeers,
-                selectedDmPeer = selectedDmPeer,
-                onSelectDmPeer = { selectedDmPeer = it },
+                joinedGroups = savedGroups.map { it.channel },
+                sendTarget = sendTarget,
+                onSelectTarget = { sendTarget = it },
                 messages = messages,
                 onSend = { input -> handleSend(input) },
                 onPanicWipe = {
                     DebrisNative.panicWipe()
                     IdentityStore.wipe(this)
                     ChatStore.wipe(this)
+                    ContactStore.wipe(this)
                     messages.clear()
+                    savedGroups.clear()
+                    savedContacts.clear()
                     verifiedPeers.clear()
-                    selectedDmPeer = null
+                    sendTarget = SendTarget.MeshBroadcast
                     localNickname = ""
                     meshService?.clearLocalBuffers()
                     localFpHex = DebrisNative.initOrLoadIdentity(null)
@@ -135,71 +153,152 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun refreshPeerList(discovered: List<BleMeshService.VerifiedPeer>) {
+        val merged = LinkedHashMap<String, BleMeshService.VerifiedPeer>()
+        savedContacts.forEach { c -> merged[c.fpHex] = BleMeshService.VerifiedPeer(c.fpHex, c.alias) }
+        discovered.forEach { p ->
+            val savedAlias = savedContacts.firstOrNull { it.fpHex == p.fpHex }?.alias.orEmpty()
+            merged[p.fpHex] = BleMeshService.VerifiedPeer(p.fpHex, savedAlias.ifBlank { p.nickname })
+        }
+        verifiedPeers.clear()
+        verifiedPeers.addAll(merged.values)
+    }
+
     private fun handleSend(input: String) {
         val nowSec = System.currentTimeMillis() / 1000L
-        if (input.startsWith("/nick ")) {
-            val newNick = input.removePrefix("/nick ").trim().take(24)
-            localNickname = newNick
-            DebrisNative.setNickname(newNick)
-            ChatStore.save(this, localNickname, messages)
-            DebrisNative.buildPeerAnnounce(nowSec)?.let { meshService?.broadcastPacket(it) }
-            appendMessage(
-                ChatLine(
-                    id = "sys-nick-$nowSec-${messages.size}",
-                    timestamp = timeFmt.format(Date(nowSec * 1000L)),
-                    senderHex = "SYSTEM",
-                    text = "Nickname set to '$newNick' and announced to mesh.",
-                    hops = 0,
-                    isSelf = true
-                )
-            )
-            return
-        }
-
-        val activeDm = selectedDmPeer
-        if (activeDm != null && !input.startsWith("/dm ")) {
-            sendEncryptedDm(activeDm.fpHex, input, nowSec)
-            return
-        }
-
-        if (input.startsWith("/dm ")) {
-            val parts = input.removePrefix("/dm ").trim().split(" ", limit = 2)
-            if (parts.size == 2 && parts[1].isNotBlank()) {
-                sendEncryptedDm(parts[0], parts[1], nowSec)
+        when {
+            input.startsWith("/nick ") -> {
+                val newNick = input.removePrefix("/nick ").trim().take(24)
+                localNickname = newNick
+                DebrisNative.setNickname(newNick)
+                persistChat()
+                DebrisNative.buildPeerAnnounce(nowSec)?.let { meshService?.broadcastPacket(it) }
+                addSystemLine("Nickname set to '$newNick' and announced.", nowSec)
             }
-            return
-        }
-
-        val encoded = DebrisNative.createBroadcastText(input, nowSec)
-        if (encoded != null) {
-            meshService?.broadcastPacket(encoded)
-            val selfDisplay = if (localNickname.isNotBlank()) {
-                "$localNickname#${localFpHex.take(4)}"
-            } else {
-                localFpHex.take(8)
+            input.startsWith("/join ") -> {
+                val parts = input.removePrefix("/join ").trim().split(" ", limit = 2)
+                if (parts.size == 2 && parts[1].isNotBlank()) {
+                    val ch = parts[0].trimStart('#').lowercase()
+                    val pass = parts[1]
+                    val gid = DebrisNative.joinGroup(ch, pass)
+                    if (gid.isNotEmpty()) {
+                        savedGroups.removeAll { it.channel == ch }
+                        savedGroups.add(ChatStore.SavedGroup(ch, pass))
+                        persistChat()
+                        sendTarget = SendTarget.GroupChannel(ch)
+                        addSystemLine("Joined encrypted group #$ch (id:$gid).", nowSec)
+                    }
+                } else {
+                    addSystemLine("Usage: /join <channel> <passphrase>", nowSec)
+                }
             }
-            appendMessage(
-                ChatLine(
-                    id = "$localFpHex-$nowSec-${messages.size}",
-                    timestamp = timeFmt.format(Date(nowSec * 1000L)),
-                    senderHex = selfDisplay,
-                    text = input,
-                    hops = 0,
-                    isSelf = true
-                )
-            )
+            input.startsWith("/leave ") -> {
+                val ch = input.removePrefix("/leave ").trim().trimStart('#').lowercase()
+                DebrisNative.leaveGroup(ch)
+                savedGroups.removeAll { it.channel == ch }
+                if (sendTarget is SendTarget.GroupChannel && (sendTarget as SendTarget.GroupChannel).channel == ch) {
+                    sendTarget = SendTarget.MeshBroadcast
+                }
+                persistChat()
+                addSystemLine("Left group #$ch.", nowSec)
+            }
+            input.startsWith("/save ") -> {
+                val parts = input.removePrefix("/save ").trim().split(" ", limit = 2)
+                if (parts.size == 2 && parts[1].isNotBlank()) {
+                    val prefix = parts[0].lowercase()
+                    val alias = parts[1].trim().take(24)
+                    val matched = verifiedPeers.firstOrNull { it.fpHex.startsWith(prefix) }
+                    val keys64 = matched?.let { DebrisNative.exportPeerKeys(it.fpHex) }
+                    if (matched != null && keys64 != null) {
+                        savedContacts.removeAll { it.fpHex == matched.fpHex }
+                        savedContacts.add(ContactStore.SavedContact(matched.fpHex, keys64, alias))
+                        ContactStore.save(this, savedContacts)
+                        DebrisNative.registerSavedPeer(matched.fpHex, keys64, alias)
+                        refreshPeerList(verifiedPeers.toList())
+                        addSystemLine("Saved contact '$alias' (${matched.fpHex.take(8)}) privately.", nowSec)
+                    } else {
+                        addSystemLine("Peer '$prefix' not found yet.", nowSec)
+                    }
+                } else {
+                    addSystemLine("Usage: /save <id_prefix> <name>", nowSec)
+                }
+            }
+            input.startsWith("/dm ") -> {
+                val parts = input.removePrefix("/dm ").trim().split(" ", limit = 2)
+                if (parts.size == 2 && parts[1].isNotBlank()) {
+                    sendEncryptedDm(parts[0], parts[1], nowSec)
+                }
+            }
+            sendTarget is SendTarget.DirectPeer -> {
+                sendEncryptedDm((sendTarget as SendTarget.DirectPeer).peer.fpHex, input, nowSec)
+            }
+            sendTarget is SendTarget.GroupChannel -> {
+                val ch = (sendTarget as SendTarget.GroupChannel).channel
+                val encoded = DebrisNative.createGroupMessage(ch, input, nowSec)
+                if (encoded != null) {
+                    meshService?.broadcastPacket(encoded)
+                    appendMessage(
+                        ChatLine(
+                            id = "grp-$ch-$nowSec-${messages.size}",
+                            timestamp = timeFmt.format(Date(nowSec * 1000L)),
+                            senderHex = selfDisplay(),
+                            text = input,
+                            hops = 0,
+                            isSelf = true,
+                            groupChannel = ch
+                        )
+                    )
+                }
+            }
+            else -> {
+                val encoded = DebrisNative.createBroadcastText(input, nowSec)
+                if (encoded != null) {
+                    meshService?.broadcastPacket(encoded)
+                    appendMessage(
+                        ChatLine(
+                            id = "$localFpHex-$nowSec-${messages.size}",
+                            timestamp = timeFmt.format(Date(nowSec * 1000L)),
+                            senderHex = selfDisplay(),
+                            text = input,
+                            hops = 0,
+                            isSelf = true
+                        )
+                    )
+                }
+            }
         }
+    }
+
+    private fun selfDisplay(): String = if (localNickname.isNotBlank()) {
+        "$localNickname#${localFpHex.take(4)}"
+    } else {
+        localFpHex.take(8)
+    }
+
+    private fun addSystemLine(text: String, nowSec: Long) {
+        appendMessage(
+            ChatLine(
+                id = "sys-$nowSec-${messages.size}",
+                timestamp = timeFmt.format(Date(nowSec * 1000L)),
+                senderHex = "SYSTEM",
+                text = text,
+                hops = 0,
+                isSelf = true
+            )
+        )
     }
 
     private fun sendEncryptedDm(targetFp: String, dmText: String, nowSec: Long) {
         val encoded = DebrisNative.createDirectEncrypted(targetFp, dmText, nowSec)
         if (encoded != null) {
             meshService?.broadcastPacket(encoded)
+            val alias = savedContacts.firstOrNull { it.fpHex.startsWith(targetFp) }?.alias.orEmpty()
+            val label = alias.ifBlank { targetFp.take(8) }
             appendMessage(
                 ChatLine(
                     id = "dm-$localFpHex-$nowSec-${messages.size}",
                     timestamp = timeFmt.format(Date(nowSec * 1000L)),
-                    senderHex = "to:${targetFp.take(8)}",
+                    senderHex = "to:$label",
                     text = dmText,
                     hops = 0,
                     isSelf = true,
@@ -207,22 +306,17 @@ class MainActivity : ComponentActivity() {
                 )
             )
         } else {
-            appendMessage(
-                ChatLine(
-                    id = "sys-dm-err-${messages.size}",
-                    timestamp = timeFmt.format(Date(nowSec * 1000L)),
-                    senderHex = "SYSTEM",
-                    text = "Unknown peer '$targetFp' (wait for PeerAnnounce).",
-                    hops = 0,
-                    isSelf = true
-                )
-            )
+            addSystemLine("Unknown peer '$targetFp' (wait for PeerAnnounce).", nowSec)
         }
     }
 
     private fun appendMessage(line: ChatLine) {
         messages.add(line)
-        ChatStore.save(this, localNickname, messages)
+        persistChat()
+    }
+
+    private fun persistChat() {
+        ChatStore.save(this, localNickname, messages, savedGroups)
     }
 
     private fun startAndBindMesh() {

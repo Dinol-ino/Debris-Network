@@ -14,30 +14,35 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Encrypted local storage for chat history (max 300 messages) and user nickname.
- * Uses Android Keystore AES-256-GCM; wiped on Panic Wipe.
+ * Permanent encrypted local storage for all chat history, user nickname, and joined groups.
+ * Uses Android Keystore AES-256-GCM with atomic temp-file writes; wiped only on confirmed Panic Wipe.
  */
 object ChatStore {
     private const val KEY_ALIAS = "debris_chat_aes_v1"
     private const val FILE_NAME = "debris_chat.enc"
-    private const val MAX_HISTORY = 300
     private const val GCM_IV_LEN = 12
     private const val GCM_TAG_BITS = 128
 
-    data class StoredState(val nickname: String, val messages: List<ChatLine>)
+    data class SavedGroup(val channel: String, val passphrase: String)
+    data class StoredState(
+        val nickname: String,
+        val messages: List<ChatLine>,
+        val groups: List<SavedGroup>
+    )
 
     fun load(context: Context): StoredState {
         return runCatching {
             val file = File(context.filesDir, FILE_NAME)
-            if (!file.exists()) return StoredState("", emptyList())
+            if (!file.exists()) return StoredState("", emptyList(), emptyList())
             val raw = file.readBytes()
-            if (raw.size <= GCM_IV_LEN) return StoredState("", emptyList())
+            if (raw.size <= GCM_IV_LEN) return StoredState("", emptyList(), emptyList())
             val iv = raw.copyOfRange(0, GCM_IV_LEN)
             val ct = raw.copyOfRange(GCM_IV_LEN, raw.size)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(GCM_TAG_BITS, iv))
             val json = JSONObject(String(cipher.doFinal(ct), Charsets.UTF_8))
             val nick = json.optString("nickname", "")
+
             val arr = json.optJSONArray("messages") ?: JSONArray()
             val list = ArrayList<ChatLine>(arr.length())
             for (i in 0 until arr.length()) {
@@ -50,19 +55,31 @@ object ChatStore {
                         text = o.getString("text"),
                         hops = o.getInt("hops"),
                         isSelf = o.getBoolean("self"),
-                        isDm = o.optBoolean("dm", false)
+                        isDm = o.optBoolean("dm", false),
+                        groupChannel = o.optString("grp", "")
                     )
                 )
             }
-            StoredState(nick, list)
-        }.getOrElse { StoredState("", emptyList()) }
+
+            val grpArr = json.optJSONArray("groups") ?: JSONArray()
+            val groups = ArrayList<SavedGroup>(grpArr.length())
+            for (i in 0 until grpArr.length()) {
+                val g = grpArr.getJSONObject(i)
+                groups.add(SavedGroup(g.getString("ch"), g.getString("pass")))
+            }
+            StoredState(nick, list, groups)
+        }.getOrElse { StoredState("", emptyList(), emptyList()) }
     }
 
-    fun save(context: Context, nickname: String, messages: List<ChatLine>) {
+    fun save(
+        context: Context,
+        nickname: String,
+        messages: List<ChatLine>,
+        groups: List<SavedGroup>
+    ) {
         runCatching {
-            val trimmed = if (messages.size > MAX_HISTORY) messages.takeLast(MAX_HISTORY) else messages
             val arr = JSONArray()
-            for (m in trimmed) {
+            for (m in messages) {
                 arr.put(
                     JSONObject()
                         .put("id", m.id)
@@ -72,9 +89,17 @@ object ChatStore {
                         .put("hops", m.hops)
                         .put("self", m.isSelf)
                         .put("dm", m.isDm)
+                        .put("grp", m.groupChannel)
                 )
             }
-            val root = JSONObject().put("nickname", nickname).put("messages", arr)
+            val grpArr = JSONArray()
+            for (g in groups) {
+                grpArr.put(JSONObject().put("ch", g.channel).put("pass", g.passphrase))
+            }
+            val root = JSONObject()
+                .put("nickname", nickname)
+                .put("messages", arr)
+                .put("groups", grpArr)
             val pt = root.toString().toByteArray(Charsets.UTF_8)
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
@@ -83,12 +108,16 @@ object ChatStore {
             val out = ByteArray(iv.size + ct.size)
             System.arraycopy(iv, 0, out, 0, iv.size)
             System.arraycopy(ct, 0, out, iv.size, ct.size)
-            File(context.filesDir, FILE_NAME).writeBytes(out)
+            val tmp = File(context.filesDir, "$FILE_NAME.tmp")
+            val target = File(context.filesDir, FILE_NAME)
+            tmp.writeBytes(out)
+            tmp.renameTo(target)
         }
     }
 
     fun wipe(context: Context) {
         runCatching { File(context.filesDir, FILE_NAME).delete() }
+        runCatching { File(context.filesDir, "$FILE_NAME.tmp").delete() }
         runCatching {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
@@ -112,4 +141,3 @@ object ChatStore {
         return gen.generateKey()
     }
 }
-

@@ -386,4 +386,24 @@ mod tests {
             .unwrap();
         assert_eq!(keys.nickname, "Mitchell");
     }
+
+    #[test]
+    fn group_encrypted_member_decrypts_and_non_member_fails() {
+        let (gid, gkey) = crypto::derive_group_credentials("rescue", "delta-99").unwrap();
+        let (_, wrong_key) = crypto::derive_group_credentials("rescue", "wrong-pass").unwrap();
+        let msg_id = random_msg_id();
+        let fp = [1u8; 8];
+        let aad = Packet::dm_aad(1, MessageType::GroupEncrypted, &msg_id, &fp, 1_700_000_000);
+        let payload =
+            crypto::encrypt_group(&gid, &gkey, &msg_id, &aad, b"evac at north gate").unwrap();
+        assert!(payload.len() <= MAX_PAYLOAD_BYTES);
+
+        let pt = crypto::decrypt_group(&gid, &gkey, &msg_id, &aad, &payload).unwrap();
+        assert_eq!(pt, b"evac at north gate");
+
+        assert_eq!(
+            crypto::decrypt_group(&gid, &wrong_key, &msg_id, &aad, &payload).unwrap_err(),
+            DebrisError::CryptoFailure
+        );
+    }
 }

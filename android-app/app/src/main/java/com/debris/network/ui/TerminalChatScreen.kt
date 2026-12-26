@@ -34,8 +34,15 @@ data class ChatLine(
     val text: String,
     val hops: Int,
     val isSelf: Boolean,
-    val isDm: Boolean = false
+    val isDm: Boolean = false,
+    val groupChannel: String = ""
 )
+
+sealed interface SendTarget {
+    data object MeshBroadcast : SendTarget
+    data class DirectPeer(val peer: BleMeshService.VerifiedPeer) : SendTarget
+    data class GroupChannel(val channel: String) : SendTarget
+}
 
 @Composable
 fun TerminalChatScreen(
@@ -44,17 +51,24 @@ fun TerminalChatScreen(
     peerCount: Int,
     batteryTier: String,
     verifiedPeers: List<BleMeshService.VerifiedPeer>,
-    selectedDmPeer: BleMeshService.VerifiedPeer?,
-    onSelectDmPeer: (BleMeshService.VerifiedPeer?) -> Unit,
+    joinedGroups: List<String>,
+    sendTarget: SendTarget,
+    onSelectTarget: (SendTarget) -> Unit,
     messages: List<ChatLine>,
     onSend: (String) -> Unit,
     onPanicWipe: () -> Unit
 ) {
     var draft by remember { mutableStateOf("") }
     var panicTapCount by remember { mutableIntStateOf(0) }
+    var showPanicConfirm by remember { mutableStateOf(false) }
 
+    val maxBytes = when (sendTarget) {
+        is SendTarget.MeshBroadcast -> PacketCodec.MAX_PAYLOAD_BYTES
+        is SendTarget.DirectPeer -> PacketCodec.MAX_PAYLOAD_BYTES - 16
+        is SendTarget.GroupChannel -> PacketCodec.MAX_PAYLOAD_BYTES - 20
+    }
     val utf8Bytes = draft.toByteArray(Charsets.UTF_8).size
-    val overLimit = utf8Bytes > PacketCodec.MAX_PAYLOAD_BYTES
+    val overLimit = utf8Bytes > maxBytes
     val canSend = draft.isNotBlank() && !overLimit
 
     val submitMessage = {
@@ -68,6 +82,41 @@ fun TerminalChatScreen(
         "$localNickname#${localFingerprintHex.take(8)}"
     } else {
         localFingerprintHex.take(8)
+    }
+
+    if (showPanicConfirm) {
+        AlertDialog(
+            onDismissRequest = { showPanicConfirm = false },
+            containerColor = Color(0xFF111827),
+            titleContentColor = Color(0xFFEF4444),
+            textContentColor = Color(0xFFE2E8F0),
+            title = {
+                Text("Confirm Panic Wipe", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Text(
+                    "This permanently erases your keys, saved contacts, joined groups, and all chat history.",
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showPanicConfirm = false
+                        onPanicWipe()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFEF4444))
+                ) {
+                    Text("WIPE ALL", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showPanicConfirm = false }) {
+                    Text("Cancel", fontFamily = FontFamily.Monospace, color = Color(0xFF94A3B8))
+                }
+            }
+        )
     }
 
     Column(
@@ -100,7 +149,7 @@ fun TerminalChatScreen(
                         panicTapCount += 1
                         if (panicTapCount >= 3) {
                             panicTapCount = 0
-                            onPanicWipe()
+                            showPanicConfirm = true
                         }
                     }
                 )
@@ -114,14 +163,14 @@ fun TerminalChatScreen(
             }
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "you:$selfLabel  •  mode:$batteryTier  •  /nick <name>",
+                text = "you:$selfLabel  •  mode:$batteryTier  •  /join <ch> <pass>  •  /save <id> <name>",
                 color = Color(0xFF94A3B8),
                 fontFamily = FontFamily.Monospace,
                 fontSize = 11.sp
             )
         }
 
-        // Tap-to-DM Peer Picker Chips
+        // Channel / Group / Tap-to-DM Picker Chips
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -130,11 +179,9 @@ fun TerminalChatScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             FilterChip(
-                selected = selectedDmPeer == null,
-                onClick = { onSelectDmPeer(null) },
-                label = {
-                    Text("#mesh (all)", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                },
+                selected = sendTarget is SendTarget.MeshBroadcast,
+                onClick = { onSelectTarget(SendTarget.MeshBroadcast) },
+                label = { Text("#mesh", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
                 colors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = Color(0xFF00FF88),
                     selectedLabelColor = Color(0xFF0A0E12),
@@ -142,6 +189,19 @@ fun TerminalChatScreen(
                     labelColor = Color(0xFFCBD5E1)
                 )
             )
+            joinedGroups.forEach { ch ->
+                FilterChip(
+                    selected = sendTarget is SendTarget.GroupChannel && sendTarget.channel == ch,
+                    onClick = { onSelectTarget(SendTarget.GroupChannel(ch)) },
+                    label = { Text("GRP:#$ch", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = Color(0xFFA855F7),
+                        selectedLabelColor = Color(0xFF0A0E12),
+                        containerColor = Color(0xFF111827),
+                        labelColor = Color(0xFFD8B4FE)
+                    )
+                )
+            }
             verifiedPeers.forEach { peer ->
                 val label = if (peer.nickname.isNotBlank()) {
                     "${peer.nickname}#${peer.fpHex.take(4)}"
@@ -149,11 +209,9 @@ fun TerminalChatScreen(
                     peer.fpHex.take(8)
                 }
                 FilterChip(
-                    selected = selectedDmPeer?.fpHex == peer.fpHex,
-                    onClick = { onSelectDmPeer(peer) },
-                    label = {
-                        Text("DM:$label", fontFamily = FontFamily.Monospace, fontSize = 12.sp)
-                    },
+                    selected = sendTarget is SendTarget.DirectPeer && sendTarget.peer.fpHex == peer.fpHex,
+                    onClick = { onSelectTarget(SendTarget.DirectPeer(peer)) },
+                    label = { Text("DM:$label", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = Color(0xFFF59E0B),
                         selectedLabelColor = Color(0xFF0A0E12),
@@ -177,6 +235,7 @@ fun TerminalChatScreen(
             items(messages, key = { it.id }) { line ->
                 val senderColor = when {
                     line.isDm -> Color(0xFFF59E0B)
+                    line.groupChannel.isNotEmpty() -> Color(0xFFA855F7)
                     line.isSelf -> Color(0xFF00FF88)
                     else -> Color(0xFF38BDF8)
                 }
@@ -187,6 +246,10 @@ fun TerminalChatScreen(
                     if (line.isDm) {
                         withStyle(SpanStyle(color = Color(0xFFF59E0B), fontWeight = FontWeight.Bold)) {
                             append("[DM] ")
+                        }
+                    } else if (line.groupChannel.isNotEmpty()) {
+                        withStyle(SpanStyle(color = Color(0xFFA855F7), fontWeight = FontWeight.Bold)) {
+                            append("[#${line.groupChannel}] ")
                         }
                     }
                     withStyle(SpanStyle(color = senderColor, fontWeight = FontWeight.Bold)) {
@@ -210,18 +273,22 @@ fun TerminalChatScreen(
 
         HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
 
-        // Input Bar with high-contrast SEND button & live 256B counter
+        // Input Bar with high-contrast SEND button & live dynamic byte counter
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(top = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            val hintText = if (selectedDmPeer != null) {
-                val n = selectedDmPeer.nickname.ifBlank { selectedDmPeer.fpHex.take(8) }
-                "DM to $n..."
-            } else {
-                "message #mesh or /nick <name>..."
+            val hintText = when (sendTarget) {
+                is SendTarget.MeshBroadcast -> "message #mesh or /join <ch> <pass>..."
+                is SendTarget.DirectPeer -> "DM to ${sendTarget.peer.nickname.ifBlank { sendTarget.peer.fpHex.take(8) }}..."
+                is SendTarget.GroupChannel -> "message #${sendTarget.channel} (encrypted)..."
+            }
+            val accentColor = when (sendTarget) {
+                is SendTarget.MeshBroadcast -> Color(0xFF00FF88)
+                is SendTarget.DirectPeer -> Color(0xFFF59E0B)
+                is SendTarget.GroupChannel -> Color(0xFFA855F7)
             }
             OutlinedTextField(
                 value = draft,
@@ -241,9 +308,9 @@ fun TerminalChatScreen(
                     fontSize = 15.sp
                 ),
                 colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = if (selectedDmPeer != null) Color(0xFFF59E0B) else Color(0xFF00FF88),
+                    focusedBorderColor = accentColor,
                     unfocusedBorderColor = Color(0xFF475569),
-                    cursorColor = Color(0xFF00FF88),
+                    cursorColor = accentColor,
                     focusedContainerColor = Color(0xFF111827),
                     unfocusedContainerColor = Color(0xFF111827)
                 ),
@@ -255,7 +322,7 @@ fun TerminalChatScreen(
             Spacer(modifier = Modifier.width(10.dp))
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = "$utf8Bytes/${PacketCodec.MAX_PAYLOAD_BYTES}B",
+                    text = "$utf8Bytes/${maxBytes}B",
                     color = if (overLimit) Color(0xFFEF4444) else Color(0xFF94A3B8),
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Medium,
@@ -267,7 +334,7 @@ fun TerminalChatScreen(
                     enabled = canSend,
                     shape = RoundedCornerShape(8.dp),
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (selectedDmPeer != null) Color(0xFFF59E0B) else Color(0xFF00FF88),
+                        containerColor = accentColor,
                         contentColor = Color(0xFF0A0E12),
                         disabledContainerColor = Color(0xFF1E293B),
                         disabledContentColor = Color(0xFF64748B)
@@ -275,7 +342,11 @@ fun TerminalChatScreen(
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
                 ) {
                     Text(
-                        text = if (selectedDmPeer != null) "DM" else "SEND",
+                        text = when (sendTarget) {
+                            is SendTarget.MeshBroadcast -> "SEND"
+                            is SendTarget.DirectPeer -> "DM"
+                            is SendTarget.GroupChannel -> "GRP"
+                        },
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.sp

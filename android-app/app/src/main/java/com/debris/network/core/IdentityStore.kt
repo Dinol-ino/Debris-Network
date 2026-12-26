@@ -11,7 +11,8 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 /**
- * Persists the 64-byte Rust identity seeds encrypted under an Android Keystore AES-GCM key.
+ * Persists the 64-byte Rust identity seeds encrypted under an Android Keystore AES-GCM key
+ * using atomic temp-file writes to prevent corruption on sudden power loss.
  */
 object IdentityStore {
     private const val KEY_ALIAS = "debris_identity_aes_v1"
@@ -40,12 +41,16 @@ object IdentityStore {
             val out = ByteArray(iv.size + ct.size)
             System.arraycopy(iv, 0, out, 0, iv.size)
             System.arraycopy(ct, 0, out, iv.size, ct.size)
-            File(context.filesDir, FILE_NAME).writeBytes(out)
+            val tmp = File(context.filesDir, "$FILE_NAME.tmp")
+            val target = File(context.filesDir, FILE_NAME)
+            tmp.writeBytes(out)
+            tmp.renameTo(target)
         }
     }
 
     fun wipe(context: Context) {
         runCatching { File(context.filesDir, FILE_NAME).delete() }
+        runCatching { File(context.filesDir, "$FILE_NAME.tmp").delete() }
         runCatching {
             val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
             if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
@@ -69,4 +74,3 @@ object IdentityStore {
         return gen.generateKey()
     }
 }
-
