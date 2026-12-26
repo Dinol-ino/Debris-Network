@@ -69,3 +69,4 @@ object IdentityStore {
         return gen.generateKey()
     }
 }
+

@@ -11,6 +11,7 @@ use crate::router::{IngestOutcome, MeshRouter};
 struct NodeState {
     identity: NodeIdentity,
     router: MeshRouter,
+    nickname: String,
 }
 
 static STATE: OnceLock<Mutex<NodeState>> = OnceLock::new();
@@ -23,6 +24,7 @@ where
         Mutex::new(NodeState {
             identity: NodeIdentity::generate(),
             router: MeshRouter::new(),
+            nickname: String::new(),
         })
     });
     let mut guard = lock.lock().expect("debris state mutex poisoned");
@@ -77,13 +79,45 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_exportIdentityS
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_setNickname<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    nick: JString<'local>,
+) {
+    if let Ok(s) = env.get_string(&nick) {
+        let name: String = s.into();
+        with_state(|st| {
+            st.nickname = name.replace(['|', '\n', '\r'], "").trim().to_string();
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_debris_network_core_DebrisNative_listPeers<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+) -> jstring {
+    let joined = with_state(|s| {
+        s.router
+            .list_peers()
+            .into_iter()
+            .map(|(fp, nick)| format!("{fp}|{nick}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
+    env.new_string(joined)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_debris_network_core_DebrisNative_buildPeerAnnounce<'local>(
     env: JNIEnv<'local>,
     _cls: JClass<'local>,
     now_sec: jlong,
 ) -> jbyteArray {
     let bytes = with_state(|s| {
-        let payload = s.identity.build_peer_announce_payload().ok()?;
+        let payload = s.identity.build_peer_announce_with_nick(&s.nickname).ok()?;
         let mut pkt = Packet::new(
             MessageType::PeerAnnounce,
             random_msg_id(),
@@ -233,7 +267,14 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_ingestPacket<'l
                     .map(|b| format!("{b:02x}"))
                     .collect();
                 match packet.msg_type {
-                    MessageType::PeerAnnounce => format!("PEER|{sender_hex}"),
+                    MessageType::PeerAnnounce => {
+                        let nick = s
+                            .router
+                            .get_peer_keys(&packet.sender_fp)
+                            .map(|k| k.nickname)
+                            .unwrap_or_default();
+                        format!("PEER|{sender_hex}|{nick}")
+                    }
                     MessageType::BroadcastText => {
                         let txt = packet.payload_as_utf8().unwrap_or("");
                         format!(
@@ -320,5 +361,6 @@ pub extern "system" fn Java_com_debris_network_core_DebrisNative_panicWipe<'loca
     with_state(|s| {
         s.identity.panic_wipe();
         s.router.clear();
+        s.nickname.clear();
     });
 }

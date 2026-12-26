@@ -361,4 +361,29 @@ mod tests {
         // Peer C walks into range later and ALSO receives it
         assert_eq!(router.packets_for_peer("AA:BB:CC:02", 8, now + 60).len(), 1);
     }
+
+    #[test]
+    fn peer_announce_carries_authenticated_nickname() {
+        let mitchell = NodeIdentity::generate();
+        let now = 1_700_000_000;
+        let payload = mitchell.build_peer_announce_with_nick("Mitchell").unwrap();
+        let mut pkt = Packet::new(
+            MessageType::PeerAnnounce,
+            random_msg_id(),
+            mitchell.fingerprint(),
+            now,
+            payload,
+        )
+        .unwrap();
+        mitchell.sign_packet(&mut pkt).unwrap();
+
+        let mut reevan_router = MeshRouter::new();
+        reevan_router
+            .ingest_raw(&pkt.encode().unwrap(), now)
+            .unwrap();
+        let keys = reevan_router
+            .get_peer_keys(&mitchell.fingerprint())
+            .unwrap();
+        assert_eq!(keys.nickname, "Mitchell");
+    }
 }

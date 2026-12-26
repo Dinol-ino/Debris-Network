@@ -12,6 +12,8 @@ object DebrisNative {
 
     external fun initOrLoadIdentity(seedBytes: ByteArray?): String
     external fun exportIdentitySeeds(): ByteArray?
+    external fun setNickname(nick: String)
+    external fun listPeers(): String
     external fun buildPeerAnnounce(nowSec: Long): ByteArray?
     external fun createBroadcastText(text: String, nowSec: Long): ByteArray?
     external fun createDirectEncrypted(peerFpHex: String, text: String, nowSec: Long): ByteArray?

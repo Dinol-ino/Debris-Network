@@ -37,6 +37,7 @@ class BleMeshService : Service() {
         val RX_CHAR_UUID: UUID = UUID.fromString("de810002-7e57-4a9b-b10e-de8100000002")
     }
 
+    data class VerifiedPeer(val fpHex: String, val nickname: String)
     data class PeerEntry(val device: BluetoothDevice, val lastSeenMs: Long, val lastSyncMs: Long)
     data class DeliveredMessage(
         val senderHex: String,
@@ -66,6 +67,7 @@ class BleMeshService : Service() {
     var onMessageDelivered: ((DeliveredMessage) -> Unit)? = null
     var onPeerCountChanged: ((Int) -> Unit)? = null
     var onBatteryTierChanged: ((String) -> Unit)? = null
+    var onVerifiedPeersChanged: ((List<VerifiedPeer>) -> Unit)? = null
 
     override fun onBind(intent: Intent?): IBinder = binder
 
@@ -175,6 +177,14 @@ class BleMeshService : Service() {
             }
             res.startsWith("PEER|") -> {
                 Log.d(TAG, "Verified peer ${res.removePrefix("PEER|")}")
+                val peers = DebrisNative.listPeers()
+                    .lines()
+                    .filter { it.contains("|") }
+                    .map { line ->
+                        val p = line.split("|", limit = 2)
+                        VerifiedPeer(p[0], p.getOrElse(1) { "" })
+                    }
+                onVerifiedPeersChanged?.invoke(peers)
                 syncAllPeers(nowSec)
             }
             res.startsWith("RELAY_DM|") -> {

@@ -15,11 +15,13 @@ use crate::packet::Packet;
 const X25519_BIND_DOMAIN: &[u8] = b"debris-x25519-bind-v1";
 const DM_HKDF_INFO: &[u8] = b"debris-network-dm-v2";
 pub const PEER_ANNOUNCE_LEN: usize = 32 + 32 + 64;
+pub const MAX_NICKNAME_BYTES: usize = 24;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerKeys {
     pub ed25519_pub: [u8; 32],
     pub x25519_pub: [u8; 32],
+    pub nickname: String,
 }
 
 /// Ephemeral or persisted node cryptographic identity.
@@ -105,6 +107,7 @@ impl NodeIdentity {
         Ok(PeerKeys {
             ed25519_pub: self.ed25519_public_bytes()?,
             x25519_pub: self.x25519_public_bytes()?,
+            nickname: String::new(),
         })
     }
 
@@ -121,16 +124,25 @@ impl NodeIdentity {
         Ok(key.sign(&msg).to_bytes())
     }
 
-    /// Builds the 128-byte self-authenticating PeerAnnounce payload:
-    /// `ed25519_pub(32) || x25519_pub(32) || ed25519_sig_over_x25519(64)`.
+    /// Builds the self-authenticating PeerAnnounce payload:
+    /// `ed25519_pub(32) || x25519_pub(32) || ed25519_sig_over_x25519(64) || [nick_len(1) || nick_utf8]`.
     pub fn build_peer_announce_payload(&self) -> Result<Vec<u8>, DebrisError> {
+        self.build_peer_announce_with_nick("")
+    }
+
+    pub fn build_peer_announce_with_nick(&self, nickname: &str) -> Result<Vec<u8>, DebrisError> {
         let ed_pub = self.ed25519_public_bytes()?;
         let x_pub = self.x25519_public_bytes()?;
         let bind_sig = self.sign_x25519_binding()?;
-        let mut payload = Vec::with_capacity(PEER_ANNOUNCE_LEN);
+        let nick_bytes = clamp_utf8(nickname, MAX_NICKNAME_BYTES);
+        let mut payload = Vec::with_capacity(PEER_ANNOUNCE_LEN + 1 + nick_bytes.len());
         payload.extend_from_slice(&ed_pub);
         payload.extend_from_slice(&x_pub);
         payload.extend_from_slice(&bind_sig);
+        if !nick_bytes.is_empty() {
+            payload.push(nick_bytes.len() as u8);
+            payload.extend_from_slice(nick_bytes);
+        }
         Ok(payload)
     }
 
@@ -257,6 +269,18 @@ pub fn random_msg_id() -> [u8; 16] {
     let mut id = [0u8; 16];
     OsRng.fill_bytes(&mut id);
     id
+}
+
+fn clamp_utf8(s: &str, max_bytes: usize) -> &[u8] {
+    let bytes = s.trim().as_bytes();
+    if bytes.len() <= max_bytes {
+        return bytes;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.trim().is_char_boundary(end) {
+        end -= 1;
+    }
+    &bytes[..end]
 }
 
 fn derive_dm_key(

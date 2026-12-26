@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::crypto::{NodeIdentity, PeerKeys, PEER_ANNOUNCE_LEN};
+use crate::crypto::{NodeIdentity, PeerKeys, MAX_NICKNAME_BYTES, PEER_ANNOUNCE_LEN};
 use crate::error::DebrisError;
 use crate::packet::{MessageType, Packet};
 
@@ -67,10 +67,10 @@ impl MeshRouter {
     }
 
     pub fn get_peer_keys(&self, fp: &[u8; 8]) -> Option<PeerKeys> {
-        self.known_peers.get(fp).copied()
+        self.known_peers.get(fp).cloned()
     }
 
-    /// Finds a peer by full 16-char hex fingerprint or 8-char prefix.
+    /// Finds a peer by full 16-char hex fingerprint or 4+ char prefix.
     pub fn find_peer_by_hex(&self, hex_prefix: &str) -> Option<([u8; 8], PeerKeys)> {
         let needle = hex_prefix.to_ascii_lowercase();
         if needle.len() < 4 {
@@ -79,10 +79,21 @@ impl MeshRouter {
         for (fp, keys) in &self.known_peers {
             let fp_hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
             if fp_hex.starts_with(&needle) {
-                return Some((*fp, *keys));
+                return Some((*fp, keys.clone()));
             }
         }
         None
+    }
+
+    /// Returns all known peers as `(fingerprint_hex, nickname)` pairs.
+    pub fn list_peers(&self) -> Vec<(String, String)> {
+        self.known_peers
+            .iter()
+            .map(|(fp, keys)| {
+                let hex: String = fp.iter().map(|b| format!("{b:02x}")).collect();
+                (hex, keys.nickname.clone())
+            })
+            .collect()
     }
 
     pub fn register_peer(&mut self, fp: [u8; 8], keys: PeerKeys) {
@@ -126,7 +137,7 @@ impl MeshRouter {
 
         match packet.msg_type {
             MessageType::PeerAnnounce => {
-                if packet.payload.len() != PEER_ANNOUNCE_LEN {
+                if packet.payload.len() < PEER_ANNOUNCE_LEN {
                     return Err(DebrisError::InvalidSignature);
                 }
                 let mut ed_pub = [0u8; 32];
@@ -136,6 +147,19 @@ impl MeshRouter {
                 x_pub.copy_from_slice(&packet.payload[32..64]);
                 bind_sig.copy_from_slice(&packet.payload[64..128]);
 
+                let nickname = if packet.payload.len() > PEER_ANNOUNCE_LEN {
+                    let nick_len = packet.payload[PEER_ANNOUNCE_LEN] as usize;
+                    if nick_len > MAX_NICKNAME_BYTES
+                        || packet.payload.len() != PEER_ANNOUNCE_LEN + 1 + nick_len
+                    {
+                        return Err(DebrisError::InvalidSignature);
+                    }
+                    String::from_utf8(packet.payload[PEER_ANNOUNCE_LEN + 1..].to_vec())
+                        .map_err(|_| DebrisError::InvalidUtf8)?
+                } else {
+                    String::new()
+                };
+
                 NodeIdentity::verify_packet(&packet, &ed_pub)?;
                 NodeIdentity::verify_x25519_binding(&ed_pub, &x_pub, &bind_sig)?;
                 self.register_peer(
@@ -143,6 +167,7 @@ impl MeshRouter {
                     PeerKeys {
                         ed25519_pub: ed_pub,
                         x25519_pub: x_pub,
+                        nickname,
                     },
                 );
             }
