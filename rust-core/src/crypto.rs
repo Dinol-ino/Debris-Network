@@ -1,0 +1,255 @@
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use hkdf::Hkdf;
+use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
+use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519Secret};
+use zeroize::Zeroize;
+
+use crate::error::DebrisError;
+use crate::packet::Packet;
+
+const X25519_BIND_DOMAIN: &[u8] = b"debris-x25519-bind-v1";
+const DM_HKDF_INFO: &[u8] = b"debris-network-dm-v2";
+pub const PEER_ANNOUNCE_LEN: usize = 32 + 32 + 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerKeys {
+    pub ed25519_pub: [u8; 32],
+    pub x25519_pub: [u8; 32],
+}
+
+/// Ephemeral or persisted node cryptographic identity.
+/// Supports Ed25519 signing, authenticated X25519 ECDH key agreement, and Panic Wipe.
+pub struct NodeIdentity {
+    signing_key: Option<SigningKey>,
+    x25519_secret: Option<X25519Secret>,
+    fingerprint: [u8; 8],
+}
+
+impl NodeIdentity {
+    /// Generates a fresh random cryptographic identity using OS CSPRNG.
+    pub fn generate() -> Self {
+        let mut ed_seed = [0u8; 32];
+        OsRng.fill_bytes(&mut ed_seed);
+        let signing_key = SigningKey::from_bytes(&ed_seed);
+        ed_seed.zeroize();
+
+        let x25519_secret = X25519Secret::random_from_rng(OsRng);
+        let fingerprint = compute_fingerprint(signing_key.verifying_key().as_bytes());
+
+        Self {
+            signing_key: Some(signing_key),
+            x25519_secret: Some(x25519_secret),
+            fingerprint,
+        }
+    }
+
+    pub fn fingerprint(&self) -> [u8; 8] {
+        self.fingerprint
+    }
+
+    pub fn fingerprint_hex(&self) -> String {
+        self.fingerprint
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    pub fn ed25519_public_bytes(&self) -> Result<[u8; 32], DebrisError> {
+        let key = self
+            .signing_key
+            .as_ref()
+            .ok_or(DebrisError::IdentityWiped)?;
+        Ok(key.verifying_key().to_bytes())
+    }
+
+    pub fn x25519_public_bytes(&self) -> Result<[u8; 32], DebrisError> {
+        let sec = self
+            .x25519_secret
+            .as_ref()
+            .ok_or(DebrisError::IdentityWiped)?;
+        Ok(X25519PublicKey::from(sec).to_bytes())
+    }
+
+    pub fn peer_keys(&self) -> Result<PeerKeys, DebrisError> {
+        Ok(PeerKeys {
+            ed25519_pub: self.ed25519_public_bytes()?,
+            x25519_pub: self.x25519_public_bytes()?,
+        })
+    }
+
+    /// Signs `X25519_BIND_DOMAIN || x25519_pub` with Ed25519 to bind the X25519 key to this identity.
+    pub fn sign_x25519_binding(&self) -> Result<[u8; 64], DebrisError> {
+        let key = self
+            .signing_key
+            .as_ref()
+            .ok_or(DebrisError::IdentityWiped)?;
+        let x_pub = self.x25519_public_bytes()?;
+        let mut msg = Vec::with_capacity(X25519_BIND_DOMAIN.len() + 32);
+        msg.extend_from_slice(X25519_BIND_DOMAIN);
+        msg.extend_from_slice(&x_pub);
+        Ok(key.sign(&msg).to_bytes())
+    }
+
+    /// Builds the 128-byte self-authenticating PeerAnnounce payload:
+    /// `ed25519_pub(32) || x25519_pub(32) || ed25519_sig_over_x25519(64)`.
+    pub fn build_peer_announce_payload(&self) -> Result<Vec<u8>, DebrisError> {
+        let ed_pub = self.ed25519_public_bytes()?;
+        let x_pub = self.x25519_public_bytes()?;
+        let bind_sig = self.sign_x25519_binding()?;
+        let mut payload = Vec::with_capacity(PEER_ANNOUNCE_LEN);
+        payload.extend_from_slice(&ed_pub);
+        payload.extend_from_slice(&x_pub);
+        payload.extend_from_slice(&bind_sig);
+        Ok(payload)
+    }
+
+    pub fn verify_x25519_binding(
+        ed25519_pub: &[u8; 32],
+        x25519_pub: &[u8; 32],
+        binding_sig: &[u8; 64],
+    ) -> Result<(), DebrisError> {
+        let verifying_key =
+            VerifyingKey::from_bytes(ed25519_pub).map_err(|_| DebrisError::InvalidSignature)?;
+        let mut msg = Vec::with_capacity(X25519_BIND_DOMAIN.len() + 32);
+        msg.extend_from_slice(X25519_BIND_DOMAIN);
+        msg.extend_from_slice(x25519_pub);
+        let sig = Signature::from_bytes(binding_sig);
+        verifying_key
+            .verify(&msg, &sig)
+            .map_err(|_| DebrisError::InvalidSignature)
+    }
+
+    pub fn sign_packet(&self, packet: &mut Packet) -> Result<(), DebrisError> {
+        let key = self
+            .signing_key
+            .as_ref()
+            .ok_or(DebrisError::IdentityWiped)?;
+        let msg = packet.signing_bytes();
+        let sig: Signature = key.sign(&msg);
+        packet.signature = sig.to_bytes();
+        Ok(())
+    }
+
+    pub fn verify_packet(
+        packet: &Packet,
+        sender_ed25519_pub: &[u8; 32],
+    ) -> Result<(), DebrisError> {
+        let verifying_key = VerifyingKey::from_bytes(sender_ed25519_pub)
+            .map_err(|_| DebrisError::InvalidSignature)?;
+        let expected_fp = compute_fingerprint(sender_ed25519_pub);
+        if expected_fp != packet.sender_fp {
+            return Err(DebrisError::InvalidSignature);
+        }
+        let sig = Signature::from_bytes(&packet.signature);
+        verifying_key
+            .verify(&packet.signing_bytes(), &sig)
+            .map_err(|_| DebrisError::InvalidSignature)
+    }
+
+    /// Encrypts a direct message payload using X25519 ECDH + HKDF-SHA256 + ChaCha20-Poly1305 AEAD
+    /// with Associated Authenticated Data (`aad`) binding packet header metadata.
+    pub fn encrypt_dm(
+        &self,
+        peer_x25519_pub: &[u8; 32],
+        peer_fp: &[u8; 8],
+        msg_id: &[u8; 16],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, DebrisError> {
+        let sec = self
+            .x25519_secret
+            .as_ref()
+            .ok_or(DebrisError::IdentityWiped)?;
+        let mut sym_key = derive_dm_key(sec, peer_x25519_pub, &self.fingerprint, peer_fp)?;
+        let cipher =
+            ChaCha20Poly1305::new_from_slice(&sym_key).map_err(|_| DebrisError::CryptoFailure)?;
+        sym_key.zeroize();
+
+        let nonce = Nonce::from_slice(&msg_id[..12]);
+        cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|_| DebrisError::CryptoFailure)
+    }
+
+    /// Decrypts a direct message payload from `peer_x25519_pub` with AAD verification.
+    pub fn decrypt_dm(
+        &self,
+        peer_x25519_pub: &[u8; 32],
+        peer_fp: &[u8; 8],
+        msg_id: &[u8; 16],
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, DebrisError> {
+        let sec = self
+            .x25519_secret
+            .as_ref()
+            .ok_or(DebrisError::IdentityWiped)?;
+        let mut sym_key = derive_dm_key(sec, peer_x25519_pub, peer_fp, &self.fingerprint)?;
+        let cipher =
+            ChaCha20Poly1305::new_from_slice(&sym_key).map_err(|_| DebrisError::CryptoFailure)?;
+        sym_key.zeroize();
+
+        let nonce = Nonce::from_slice(&msg_id[..12]);
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad,
+                },
+            )
+            .map_err(|_| DebrisError::CryptoFailure)
+    }
+
+    /// Panic Wipe: immediately zeroes and drops private key material from memory.
+    pub fn panic_wipe(&mut self) {
+        self.signing_key = None;
+        self.x25519_secret = None;
+        self.fingerprint.zeroize();
+    }
+}
+
+pub fn compute_fingerprint(ed25519_pub: &[u8; 32]) -> [u8; 8] {
+    let digest = Sha256::digest(ed25519_pub);
+    let mut fp = [0u8; 8];
+    fp.copy_from_slice(&digest[..8]);
+    fp
+}
+
+pub fn random_msg_id() -> [u8; 16] {
+    let mut id = [0u8; 16];
+    OsRng.fill_bytes(&mut id);
+    id
+}
+
+fn derive_dm_key(
+    our_secret: &X25519Secret,
+    peer_pub: &[u8; 32],
+    sender_fp: &[u8; 8],
+    recipient_fp: &[u8; 8],
+) -> Result<[u8; 32], DebrisError> {
+    let shared = our_secret.diffie_hellman(&X25519PublicKey::from(*peer_pub));
+    let mut shared_bytes = *shared.as_bytes();
+    let mut salt = [0u8; 16];
+    salt[..8].copy_from_slice(sender_fp);
+    salt[8..].copy_from_slice(recipient_fp);
+
+    let hk = Hkdf::<Sha256>::new(Some(&salt), &shared_bytes);
+    shared_bytes.zeroize();
+
+    let mut okm = [0u8; 32];
+    hk.expand(DM_HKDF_INFO, &mut okm)
+        .map_err(|_| DebrisError::CryptoFailure)?;
+    Ok(okm)
+}
