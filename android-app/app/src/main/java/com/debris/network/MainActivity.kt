@@ -145,10 +145,6 @@ class MainActivity : ComponentActivity() {
                 locationEnabled = locationEnabled,
                 onToggleLocation = { toggleLocation() },
                 wallpaperIndex = wallpaperIndex,
-                onSelectWallpaper = { idx ->
-                    wallpaperIndex = idx
-                    persistChat()
-                },
                 verifiedPeers = verifiedPeers,
                 joinedGroups = savedGroups.map { it.channel },
                 sendTarget = sendTarget,
@@ -236,13 +232,35 @@ class MainActivity : ComponentActivity() {
 
     private fun handleSend(input: String) {
         val nowSec = System.currentTimeMillis() / 1000L
+        val trimmed = input.trim()
+
+        if (trimmed == "/help" || trimmed == "--help" || trimmed.endsWith(" --help")) {
+            handleHelpCommand(trimmed, nowSec)
+            return
+        }
+
         when {
-            input == "/wall" -> {
-                wallpaperIndex = (wallpaperIndex + 1) % WALLPAPER_THEMES.size
-                persistChat()
-                addSystemLine("Wallpaper: ${WALLPAPER_THEMES[wallpaperIndex].name}", nowSec)
+            trimmed == "/wall" || trimmed.startsWith("/wall ") -> {
+                val arg = trimmed.removePrefix("/wall").trim()
+                if (arg.isEmpty()) {
+                    wallpaperIndex = (wallpaperIndex + 1) % WALLPAPER_THEMES.size
+                    persistChat()
+                    val t = WALLPAPER_THEMES[wallpaperIndex]
+                    addSystemLine("Wallpaper [${t.id}]: ${t.name}", nowSec)
+                } else {
+                    val id = arg.toIntOrNull()
+                    val idx = WALLPAPER_THEMES.indexOfFirst { it.id == id }
+                    if (idx >= 0) {
+                        wallpaperIndex = idx
+                        persistChat()
+                        val t = WALLPAPER_THEMES[idx]
+                        addSystemLine("Wallpaper switched to [${t.id}] ${t.name}", nowSec)
+                    } else {
+                        addSystemLine("Invalid wallpaper '$arg'. Type /wall --help for IDs (1-${WALLPAPER_THEMES.size}).", nowSec)
+                    }
+                }
             }
-            input == "/loc" || input == "/sos" -> {
+            trimmed == "/loc" || trimmed == "/sos" -> {
                 if (!locationEnabled) {
                     addSystemLine("Location is OFF. Tap LOC OFF at top to enable.", nowSec)
                     return
@@ -254,20 +272,33 @@ class MainActivity : ComponentActivity() {
                 }
                 val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
                 val batt = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY).coerceIn(0, 100)
-                val tag = if (input == "/sos") "[SOS]" else "[LOC]"
+                val tag = if (trimmed == "/sos") "[SOS]" else "[LOC]"
                 val msg = String.format(Locale.US, "%s %.5f, %.5f (batt:%d%%)", tag, loc.latitude, loc.longitude, batt)
                 dispatchToActiveTarget(msg, nowSec)
             }
-            input.startsWith("/nick ") -> {
-                val newNick = input.removePrefix("/nick ").trim().take(24)
+            trimmed.startsWith("/name ") || trimmed.startsWith("/nick ") -> {
+                val rawArg = if (trimmed.startsWith("/name ")) {
+                    trimmed.removePrefix("/name ").trim()
+                } else {
+                    trimmed.removePrefix("/nick ").trim()
+                }
+                val newNick = if (rawArg.startsWith("--edit ")) {
+                    rawArg.removePrefix("--edit ").trim().take(24)
+                } else {
+                    rawArg.take(24)
+                }
+                if (newNick.isBlank()) {
+                    addSystemLine("Usage: /name <name> or /name --edit <new_name>", nowSec)
+                    return
+                }
                 localNickname = newNick
                 DebrisNative.setNickname(newNick)
                 persistChat()
                 DebrisNative.buildPeerAnnounce(nowSec)?.let { meshService?.broadcastPacket(it) }
-                addSystemLine("Nickname set to '$newNick' and announced.", nowSec)
+                addSystemLine("Display name set to '$newNick' and announced.", nowSec)
             }
-            input.startsWith("/join ") -> {
-                val parts = input.removePrefix("/join ").trim().split(" ", limit = 2)
+            trimmed.startsWith("/join ") -> {
+                val parts = trimmed.removePrefix("/join ").trim().split(" ", limit = 2)
                 if (parts.size == 2 && parts[1].isNotBlank()) {
                     val ch = parts[0].trimStart('#').lowercase()
                     val pass = parts[1]
@@ -280,11 +311,11 @@ class MainActivity : ComponentActivity() {
                         addSystemLine("Joined encrypted group #$ch (id:$gid).", nowSec)
                     }
                 } else {
-                    addSystemLine("Usage: /join <channel> <passphrase>", nowSec)
+                    addSystemLine("Usage: /join <channel> <passphrase> (or /join --help)", nowSec)
                 }
             }
-            input.startsWith("/leave ") -> {
-                val ch = input.removePrefix("/leave ").trim().trimStart('#').lowercase()
+            trimmed.startsWith("/leave ") -> {
+                val ch = trimmed.removePrefix("/leave ").trim().trimStart('#').lowercase()
                 DebrisNative.leaveGroup(ch)
                 savedGroups.removeAll { it.channel == ch }
                 if (sendTarget is SendTarget.GroupChannel && (sendTarget as SendTarget.GroupChannel).channel == ch) {
@@ -293,8 +324,8 @@ class MainActivity : ComponentActivity() {
                 persistChat()
                 addSystemLine("Left group #$ch.", nowSec)
             }
-            input.startsWith("/save ") -> {
-                val parts = input.removePrefix("/save ").trim().split(" ", limit = 2)
+            trimmed.startsWith("/save ") -> {
+                val parts = trimmed.removePrefix("/save ").trim().split(" ", limit = 2)
                 if (parts.size == 2 && parts[1].isNotBlank()) {
                     val prefix = parts[0].lowercase()
                     val alias = parts[1].trim().take(24)
@@ -311,17 +342,47 @@ class MainActivity : ComponentActivity() {
                         addSystemLine("Peer '$prefix' not found yet.", nowSec)
                     }
                 } else {
-                    addSystemLine("Usage: /save <id_prefix> <name>", nowSec)
+                    addSystemLine("Usage: /save <id_prefix> <name> (or /save --help)", nowSec)
                 }
             }
-            input.startsWith("/dm ") -> {
-                val parts = input.removePrefix("/dm ").trim().split(" ", limit = 2)
+            trimmed.startsWith("/dm ") -> {
+                val parts = trimmed.removePrefix("/dm ").trim().split(" ", limit = 2)
                 if (parts.size == 2 && parts[1].isNotBlank()) {
                     sendEncryptedDm(parts[0], parts[1], nowSec)
+                } else {
+                    addSystemLine("Usage: /dm <id_prefix> <message> (or /dm --help)", nowSec)
                 }
             }
-            else -> dispatchToActiveTarget(input, nowSec)
+            else -> dispatchToActiveTarget(trimmed, nowSec)
         }
+    }
+
+    private fun handleHelpCommand(cmd: String, nowSec: Long) {
+        val topic = cmd.removeSuffix("--help").trim().trimStart('/').lowercase()
+        val helpText = when (topic) {
+            "", "help" -> """
+                Debris Commands (add --help to any):
+                /name <name> | /name --edit <new>
+                /wall [1-4]  (switch wallpaper + theme)
+                /join <ch> <pass>  |  /leave <ch>
+                /save <id> <alias> (private contact)
+                /dm <id> <msg>     (encrypted DM)
+                /loc  |  /sos      (needs LOC ON)
+            """.trimIndent()
+            "wall" -> {
+                val list = WALLPAPER_THEMES.joinToString("\n") { "  ${it.id}: ${it.name}" }
+                "Switch background & accent theme:\n  /wall (cycle next)\n  /wall <id> (pick exact)\nWallpapers:\n$list"
+            }
+            "name", "nick" -> "Set or edit your mesh display name (max 24B):\n  /name Dinol\n  /name --edit dinolino"
+            "join" -> "Create or join an encrypted group (236B max):\n  /join rescue alpha123\nAnyone with the same channel + passphrase decrypts it."
+            "leave" -> "Leave an encrypted group:\n  /leave rescue"
+            "save" -> "Save a peer's keys locally under an alias:\n  /save a1b2 Reevan"
+            "dm" -> "Send an end-to-end encrypted DM:\n  /dm a1b2 meet at gate 4"
+            "loc" -> "Broadcast GPS coordinates + battery (requires LOC ON):\n  /loc"
+            "sos" -> "Broadcast emergency [SOS] coordinates + battery:\n  /sos"
+            else -> "No help topic for '$topic'. Type /help for all commands."
+        }
+        addSystemLine(helpText, nowSec)
     }
 
     private fun dispatchToActiveTarget(text: String, nowSec: Long) {

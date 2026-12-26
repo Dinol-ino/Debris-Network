@@ -2,6 +2,7 @@ package com.debris.network.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,6 +24,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
@@ -34,6 +37,7 @@ import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.debris.network.R
 import com.debris.network.ble.BleMeshService
 import com.debris.network.core.PacketCodec
 
@@ -57,23 +61,59 @@ sealed interface SendTarget {
 data class SlashCommand(val insert: String, val desc: String)
 
 private val SLASH_COMMANDS = listOf(
-    SlashCommand("/nick ", "Set your display name"),
+    SlashCommand("/help", "List all commands & --help syntax"),
+    SlashCommand("/name ", "Set name: /name Dinol | --edit | --help"),
+    SlashCommand("/wall", "Switch wallpaper + theme: /wall [1-4] | --help"),
     SlashCommand("/join ", "Join encrypted group: /join <ch> <pass>"),
     SlashCommand("/leave ", "Leave group: /leave <ch>"),
-    SlashCommand("/save ", "Save peer contact: /save <id> <name>"),
+    SlashCommand("/save ", "Save contact: /save <id> <name>"),
     SlashCommand("/dm ", "Encrypted DM: /dm <id> <msg>"),
-    SlashCommand("/loc", "Share GPS coordinates"),
-    SlashCommand("/sos", "Broadcast emergency SOS + battery"),
-    SlashCommand("/wall", "Switch pixelated wallpaper")
+    SlashCommand("/loc", "Share GPS coordinates (or /loc --help)"),
+    SlashCommand("/sos", "Emergency SOS + battery (or /sos --help)")
 )
 
-data class WallpaperTheme(val name: String, val base: Color, val px1: Color, val px2: Color)
+data class WallpaperTheme(
+    val id: Int,
+    val name: String,
+    val drawableRes: Int?,
+    val accent: Color,
+    val secondary: Color,
+    val scrim: Color
+)
 
 val WALLPAPER_THEMES = listOf(
-    WallpaperTheme("Matrix Pixel", Color(0xFF0A0E12), Color(0xFF0E1D17), Color(0xFF0B1411)),
-    WallpaperTheme("Cyber Slate", Color(0xFF0A0E12), Color(0xFF121C2D), Color(0xFF0D1420)),
-    WallpaperTheme("Amber Grid", Color(0xFF0A0E12), Color(0xFF1E160A), Color(0xFF140F07)),
-    WallpaperTheme("Pure Black", Color(0xFF0A0E12), Color(0xFF0A0E12), Color(0xFF0A0E12))
+    WallpaperTheme(
+        id = 1,
+        name = "Crimson Wave",
+        drawableRes = R.drawable.wall_crimson_wave,
+        accent = Color(0xFFEF4444),
+        secondary = Color(0xFFFCA5A5),
+        scrim = Color(0xB3050507)
+    ),
+    WallpaperTheme(
+        id = 2,
+        name = "Cyber City",
+        drawableRes = R.drawable.wall_cyber_city,
+        accent = Color(0xFF00FF88),
+        secondary = Color(0xFF38BDF8),
+        scrim = Color(0xB80A0E12)
+    ),
+    WallpaperTheme(
+        id = 3,
+        name = "Sakura Pagoda",
+        drawableRes = R.drawable.wall_sakura_pagoda,
+        accent = Color(0xFFF472B6),
+        secondary = Color(0xFF34D399),
+        scrim = Color(0xBA0B0F17)
+    ),
+    WallpaperTheme(
+        id = 4,
+        name = "Pure Dark",
+        drawableRes = null,
+        accent = Color(0xFF00FF88),
+        secondary = Color(0xFF38BDF8),
+        scrim = Color(0xFF0A0E12)
+    )
 )
 
 @Composable
@@ -85,7 +125,6 @@ fun TerminalChatScreen(
     locationEnabled: Boolean,
     onToggleLocation: () -> Unit,
     wallpaperIndex: Int,
-    onSelectWallpaper: (Int) -> Unit,
     verifiedPeers: List<BleMeshService.VerifiedPeer>,
     joinedGroups: List<String>,
     sendTarget: SendTarget,
@@ -101,7 +140,6 @@ fun TerminalChatScreen(
     var showPanicConfirm by remember { mutableStateOf(false) }
     var showDrawPad by remember { mutableStateOf(false) }
     var showPlusMenu by remember { mutableStateOf(false) }
-    var showWallpaperPicker by remember { mutableStateOf(false) }
 
     val activeTheme = WALLPAPER_THEMES[wallpaperIndex.coerceIn(0, WALLPAPER_THEMES.lastIndex)]
     val maxBytes = when (sendTarget) {
@@ -170,64 +208,9 @@ fun TerminalChatScreen(
         )
     }
 
-    if (showWallpaperPicker) {
-        AlertDialog(
-            onDismissRequest = { showWallpaperPicker = false },
-            containerColor = Color(0xFF111827),
-            titleContentColor = Color(0xFF00FF88),
-            title = {
-                Text("Pixelated Wallpaper", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    WALLPAPER_THEMES.forEachIndexed { idx, theme ->
-                        val selected = idx == wallpaperIndex
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(
-                                    if (selected) Color(0xFF1E293B) else Color(0xFF0A0E12),
-                                    RoundedCornerShape(8.dp)
-                                )
-                                .border(
-                                    1.dp,
-                                    if (selected) Color(0xFF00FF88) else Color(0xFF334155),
-                                    RoundedCornerShape(8.dp)
-                                )
-                                .clickable {
-                                    onSelectWallpaper(idx)
-                                    showWallpaperPicker = false
-                                }
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = theme.name,
-                                color = if (selected) Color(0xFF00FF88) else Color(0xFFE2E8F0),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 14.sp
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(18.dp)
-                                    .background(theme.px1, RoundedCornerShape(4.dp))
-                                    .border(1.dp, Color(0xFF475569), RoundedCornerShape(4.dp))
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showWallpaperPicker = false }) {
-                    Text("Close", fontFamily = FontFamily.Monospace, color = Color(0xFF94A3B8))
-                }
-            }
-        )
-    }
-
     if (showDrawPad) {
         SketchPadDialog(
+            accent = activeTheme.accent,
             onDismiss = { showDrawPad = false },
             onSendSketch = { brailleArt ->
                 showDrawPad = false
@@ -239,10 +222,22 @@ fun TerminalChatScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(activeTheme.base)
+            .background(Color(0xFF0A0E12))
     ) {
-        // Procedural Pixelated Wallpaper Background
-        PixelatedWallpaper(theme = activeTheme, modifier = Modifier.fillMaxSize())
+        // Selected Wallpaper Image + Theme Readability Scrim
+        activeTheme.drawableRes?.let { resId ->
+            Image(
+                painter = painterResource(id = resId),
+                contentDescription = activeTheme.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(activeTheme.scrim)
+        )
 
         Column(
             modifier = Modifier
@@ -265,7 +260,7 @@ fun TerminalChatScreen(
                 ) {
                     Text(
                         text = "DEBRIS",
-                        color = Color(0xFF00FF88),
+                        color = activeTheme.accent,
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         fontSize = 20.sp,
@@ -284,17 +279,17 @@ fun TerminalChatScreen(
                     ) {
                         HeaderPill(
                             label = if (locationEnabled) "LOC ON" else "LOC OFF",
-                            color = if (locationEnabled) Color(0xFF00FF88) else Color(0xFF64748B),
+                            color = if (locationEnabled) activeTheme.accent else Color(0xFF94A3B8),
                             onClick = onToggleLocation
                         )
                         HeaderPill(
                             label = "Share",
-                            color = Color(0xFF38BDF8),
+                            color = activeTheme.secondary,
                             onClick = onShareApk
                         )
                         Text(
                             text = "p:$peerCount",
-                            color = if (peerCount > 0) Color(0xFF00FF88) else Color(0xFF94A3B8),
+                            color = if (peerCount > 0) activeTheme.accent else Color(0xFFCBD5E1),
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
                             fontSize = 13.sp
@@ -303,14 +298,14 @@ fun TerminalChatScreen(
                 }
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
-                    text = "you:$selfLabel  •  $batteryTier  •  type / for commands",
-                    color = Color(0xFF94A3B8),
+                    text = "you:$selfLabel  •  $batteryTier  •  type /help",
+                    color = Color(0xFFCBD5E1),
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp
                 )
             }
 
-            // Show target switcher only when groups or peers exist (no redundant lone #mesh chip)
+            // Target switcher shown only when groups or peers exist
             if (joinedGroups.isNotEmpty() || verifiedPeers.isNotEmpty()) {
                 Row(
                     modifier = Modifier
@@ -324,9 +319,9 @@ fun TerminalChatScreen(
                         onClick = { onSelectTarget(SendTarget.MeshBroadcast) },
                         label = { Text("All", fontFamily = FontFamily.Monospace, fontSize = 12.sp) },
                         colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = Color(0xFF00FF88),
+                            selectedContainerColor = activeTheme.accent,
                             selectedLabelColor = Color(0xFF0A0E12),
-                            containerColor = Color(0xFF111827),
+                            containerColor = Color(0xCC111827),
                             labelColor = Color(0xFFCBD5E1)
                         )
                     )
@@ -338,7 +333,7 @@ fun TerminalChatScreen(
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = Color(0xFFA855F7),
                                 selectedLabelColor = Color(0xFF0A0E12),
-                                containerColor = Color(0xFF111827),
+                                containerColor = Color(0xCC111827),
                                 labelColor = Color(0xFFD8B4FE)
                             )
                         )
@@ -356,15 +351,15 @@ fun TerminalChatScreen(
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = Color(0xFFF59E0B),
                                 selectedLabelColor = Color(0xFF0A0E12),
-                                containerColor = Color(0xFF111827),
-                                labelColor = Color(0xFF38BDF8)
+                                containerColor = Color(0xCC111827),
+                                labelColor = activeTheme.secondary
                             )
                         )
                     }
                 }
             }
 
-            HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
+            HorizontalDivider(color = Color(0x66475569), thickness = 1.dp)
 
             // Message Feed
             LazyColumn(
@@ -380,11 +375,11 @@ fun TerminalChatScreen(
                         line.text.startsWith("[SOS]") -> Color(0xFFEF4444)
                         line.isDm -> Color(0xFFF59E0B)
                         line.groupChannel.isNotEmpty() -> Color(0xFFA855F7)
-                        line.isSelf -> Color(0xFF00FF88)
-                        else -> Color(0xFF38BDF8)
+                        line.isSelf -> activeTheme.accent
+                        else -> activeTheme.secondary
                     }
                     val formatted = buildAnnotatedString {
-                        withStyle(SpanStyle(color = Color(0xFF64748B))) {
+                        withStyle(SpanStyle(color = Color(0xFF94A3B8))) {
                             append("[${line.timestamp}] ")
                         }
                         if (line.isDm) {
@@ -402,7 +397,7 @@ fun TerminalChatScreen(
                         if (line.text.contains('\n')) append('\n')
                         withStyle(
                             SpanStyle(
-                                color = if (isGeo) Color(0xFF38BDF8) else Color(0xFFF8FAFC)
+                                color = if (isGeo) activeTheme.secondary else Color(0xFFF8FAFC)
                             )
                         ) {
                             append(line.text)
@@ -431,8 +426,8 @@ fun TerminalChatScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(bottom = 6.dp)
-                        .background(Color(0xFF111827), RoundedCornerShape(8.dp))
-                        .border(1.dp, Color(0xFF334155), RoundedCornerShape(8.dp))
+                        .background(Color(0xE6111827), RoundedCornerShape(8.dp))
+                        .border(1.dp, activeTheme.accent.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
                         .padding(vertical = 4.dp)
                 ) {
                     slashMatches.forEach { cmd ->
@@ -451,14 +446,14 @@ fun TerminalChatScreen(
                         ) {
                             Text(
                                 text = cmd.insert.trim(),
-                                color = Color(0xFF00FF88),
+                                color = activeTheme.accent,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 13.sp
                             )
                             Text(
                                 text = cmd.desc,
-                                color = Color(0xFF94A3B8),
+                                color = Color(0xFFCBD5E1),
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 11.sp
                             )
@@ -467,7 +462,7 @@ fun TerminalChatScreen(
                 }
             }
 
-            // Expandable "+" Tool Menu (Draw, Location, SOS, Wallpaper)
+            // Expandable "+" Tool Menu (Draw, Location, SOS — Wallpaper moved to /wall)
             AnimatedVisibility(visible = showPlusMenu) {
                 Row(
                     modifier = Modifier
@@ -476,28 +471,24 @@ fun TerminalChatScreen(
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    MenuPill("Draw", Color(0xFFA855F7)) {
+                    MenuPill("Draw", activeTheme.secondary) {
                         showPlusMenu = false
                         showDrawPad = true
                     }
-                    MenuPill("Location", if (locationEnabled) Color(0xFF00FF88) else Color(0xFF94A3B8)) {
+                    MenuPill("Location", if (locationEnabled) activeTheme.accent else Color(0xFFCBD5E1)) {
                         showPlusMenu = false
                         onSend("/loc")
                     }
-                    MenuPill("SOS", if (locationEnabled) Color(0xFFEF4444) else Color(0xFF94A3B8)) {
+                    MenuPill("SOS", if (locationEnabled) Color(0xFFEF4444) else Color(0xFFCBD5E1)) {
                         showPlusMenu = false
                         onSend("/sos")
-                    }
-                    MenuPill("Wallpaper", Color(0xFF38BDF8)) {
-                        showPlusMenu = false
-                        showWallpaperPicker = true
                     }
                 }
             }
 
-            HorizontalDivider(color = Color(0xFF1E293B), thickness = 1.dp)
+            HorizontalDivider(color = Color(0x66475569), thickness = 1.dp)
 
-            // Input Bar with "+" Button, Text Field, and SEND Button
+            // Input Bar with "+" Button, Text Field, and Theme-Colored SEND Button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -505,12 +496,12 @@ fun TerminalChatScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 val hintText = when (sendTarget) {
-                    is SendTarget.MeshBroadcast -> "message or /..."
+                    is SendTarget.MeshBroadcast -> "message or /help..."
                     is SendTarget.DirectPeer -> "DM ${sendTarget.peer.nickname.ifBlank { sendTarget.peer.fpHex.take(8) }}..."
                     is SendTarget.GroupChannel -> "message #${sendTarget.channel}..."
                 }
                 val accentColor = when (sendTarget) {
-                    is SendTarget.MeshBroadcast -> Color(0xFF00FF88)
+                    is SendTarget.MeshBroadcast -> activeTheme.accent
                     is SendTarget.DirectPeer -> Color(0xFFF59E0B)
                     is SendTarget.GroupChannel -> Color(0xFFA855F7)
                 }
@@ -519,16 +510,16 @@ fun TerminalChatScreen(
                     modifier = Modifier
                         .size(44.dp)
                         .background(
-                            if (showPlusMenu) accentColor else Color(0xFF111827),
+                            if (showPlusMenu) accentColor else Color(0xCC111827),
                             RoundedCornerShape(8.dp)
                         )
-                        .border(1.dp, Color(0xFF334155), RoundedCornerShape(8.dp))
+                        .border(1.dp, Color(0xFF475569), RoundedCornerShape(8.dp))
                         .clickable { showPlusMenu = !showPlusMenu },
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = if (showPlusMenu) "×" else "+",
-                        color = if (showPlusMenu) Color(0xFF0A0E12) else Color(0xFFE2E8F0),
+                        color = if (showPlusMenu) Color(0xFF0A0E12) else Color(0xFFF8FAFC),
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Bold,
                         fontSize = 20.sp
@@ -546,7 +537,7 @@ fun TerminalChatScreen(
                             text = hintText,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 14.sp,
-                            color = Color(0xFF64748B)
+                            color = Color(0xFF94A3B8)
                         )
                     },
                     textStyle = TextStyle(
@@ -558,8 +549,8 @@ fun TerminalChatScreen(
                         focusedBorderColor = accentColor,
                         unfocusedBorderColor = Color(0xFF475569),
                         cursorColor = accentColor,
-                        focusedContainerColor = Color(0xFF111827),
-                        unfocusedContainerColor = Color(0xFF111827)
+                        focusedContainerColor = Color(0xCC111827),
+                        unfocusedContainerColor = Color(0xCC111827)
                     ),
                     shape = RoundedCornerShape(8.dp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
@@ -572,7 +563,7 @@ fun TerminalChatScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     Text(
                         text = "$utf8Bytes/${maxBytes}B",
-                        color = if (overLimit) Color(0xFFEF4444) else Color(0xFF94A3B8),
+                        color = if (overLimit) Color(0xFFEF4444) else Color(0xFFCBD5E1),
                         fontFamily = FontFamily.Monospace,
                         fontWeight = FontWeight.Medium,
                         fontSize = 11.sp
@@ -585,8 +576,8 @@ fun TerminalChatScreen(
                         colors = ButtonDefaults.buttonColors(
                             containerColor = accentColor,
                             contentColor = Color(0xFF0A0E12),
-                            disabledContainerColor = Color(0xFF1E293B),
-                            disabledContentColor = Color(0xFF64748B)
+                            disabledContainerColor = Color(0xCC1E293B),
+                            disabledContentColor = Color(0xFF94A3B8)
                         ),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp)
                     ) {
@@ -608,31 +599,6 @@ fun TerminalChatScreen(
 }
 
 @Composable
-private fun PixelatedWallpaper(theme: WallpaperTheme, modifier: Modifier = Modifier) {
-    Canvas(modifier = modifier) {
-        if (theme.px1 == theme.base) return@Canvas
-        val block = 14.dp.toPx()
-        val cols = (size.width / block).toInt() + 1
-        val rows = (size.height / block).toInt() + 1
-        for (r in 0 until rows) {
-            for (c in 0 until cols) {
-                val hash = (r * 73856093) xor (c * 19349663)
-                val color = when (hash and 7) {
-                    0 -> theme.px1
-                    1, 2 -> theme.px2
-                    else -> continue
-                }
-                drawRect(
-                    color = color,
-                    topLeft = Offset(c * block, r * block),
-                    size = Size(block - 1.5f, block - 1.5f)
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun HeaderPill(label: String, color: Color, onClick: () -> Unit) {
     Text(
         text = label,
@@ -641,8 +607,8 @@ private fun HeaderPill(label: String, color: Color, onClick: () -> Unit) {
         fontWeight = FontWeight.Bold,
         fontSize = 12.sp,
         modifier = Modifier
-            .background(Color(0xFF111827), RoundedCornerShape(6.dp))
-            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(6.dp))
+            .background(Color(0xCC111827), RoundedCornerShape(6.dp))
+            .border(1.dp, Color(0xFF334155), RoundedCornerShape(6.dp))
             .clickable { onClick() }
             .padding(horizontal = 8.dp, vertical = 4.dp)
     )
@@ -657,15 +623,15 @@ private fun MenuPill(label: String, color: Color, onClick: () -> Unit) {
         fontWeight = FontWeight.Bold,
         fontSize = 13.sp,
         modifier = Modifier
-            .background(Color(0xFF111827), RoundedCornerShape(8.dp))
-            .border(1.dp, Color(0xFF334155), RoundedCornerShape(8.dp))
+            .background(Color(0xE6111827), RoundedCornerShape(8.dp))
+            .border(1.dp, Color(0xFF475569), RoundedCornerShape(8.dp))
             .clickable { onClick() }
             .padding(horizontal = 12.dp, vertical = 7.dp)
     )
 }
 
 @Composable
-private fun SketchPadDialog(onDismiss: () -> Unit, onSendSketch: (String) -> Unit) {
+private fun SketchPadDialog(accent: Color, onDismiss: () -> Unit, onSendSketch: (String) -> Unit) {
     val gridW = 32
     val gridH = 16
     val pixels = remember { mutableStateListOf<Boolean>().apply { repeat(gridW * gridH) { add(false) } } }
@@ -673,7 +639,7 @@ private fun SketchPadDialog(onDismiss: () -> Unit, onSendSketch: (String) -> Uni
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Color(0xFF111827),
-        titleContentColor = Color(0xFF00FF88),
+        titleContentColor = accent,
         title = {
             Text("Micro-Sketchpad (195B)", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, fontSize = 15.sp)
         },
@@ -706,7 +672,7 @@ private fun SketchPadDialog(onDismiss: () -> Unit, onSendSketch: (String) -> Uni
                         for (x in 0 until gridW) {
                             if (pixels[y * gridW + x]) {
                                 drawRect(
-                                    color = Color(0xFF00FF88),
+                                    color = accent,
                                     topLeft = Offset(x * cellW, y * cellH),
                                     size = Size(cellW, cellH)
                                 )
@@ -726,7 +692,7 @@ private fun SketchPadDialog(onDismiss: () -> Unit, onSendSketch: (String) -> Uni
         confirmButton = {
             Button(
                 onClick = { onSendSketch(AsciiMediaCodec.brailleGridToString(pixels.toBooleanArray())) },
-                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF00FF88), contentColor = Color(0xFF0A0E12))
+                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF0A0E12))
             ) {
                 Text("SEND", fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
             }
