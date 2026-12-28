@@ -1,7 +1,14 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+val keystoreProps = Properties().apply {
+    val f = rootProject.file("../keystore.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
 }
 
 android {
@@ -13,7 +20,7 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "0.1.0-sprint1"
+        versionName = "0.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -25,9 +32,12 @@ android {
         if (ksFile.exists()) {
             create("release") {
                 storeFile = ksFile
-                storePassword = "debris-mesh-release"
-                keyAlias = "debris"
-                keyPassword = "debris-mesh-release"
+                storePassword = keystoreProps.getProperty("storePassword")
+                    ?: System.getenv("DEBRIS_STORE_PASSWORD")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                    ?: System.getenv("DEBRIS_KEY_ALIAS") ?: "debris"
+                keyPassword = keystoreProps.getProperty("keyPassword")
+                    ?: System.getenv("DEBRIS_KEY_PASSWORD")
             }
         }
     }

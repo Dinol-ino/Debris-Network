@@ -59,3 +59,4 @@ cd rust-core && cargo test
 # 2. Build Android unit tests & release APK
 cd ../android-app && ./gradlew testDebugUnitTest assembleRelease
 ```
+

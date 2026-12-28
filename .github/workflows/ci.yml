@@ -21,7 +21,7 @@ jobs:
           cargo clippy --all-targets -- -D warnings
           cargo test
 
-  android-unit-tests:
+  android-build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,7 +29,6 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Run Kotlin unit tests
+      - name: Run Kotlin unit tests and build Debug APK
         working-directory: android-app
-        run: ./gradlew testDebugUnitTest
-
+        run: ./gradlew testDebugUnitTest assembleDebug
